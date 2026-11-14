@@ -43,15 +43,15 @@ public class EnrollmentService {
 
     public void assignCollegeToDrive(Long driveId,
             Long collegeId, String callerRole) {
-        if (!"COMPANY_ADMIN".equals(callerRole)) {
+        if (!"COMPANY_ADMIN".equals(callerRole)
+                && !"SUPER_ADMIN".equals(callerRole)) {
             throw new AccessDeniedException(
                 "Only Company Admin can assign colleges to drives");
         }
         if (driveCollegeRepository
                 .findByDriveIdAndCollegeId(driveId, collegeId)
                 .isPresent()) {
-            throw new BadRequestException(
-                "College is already assigned to this drive");
+            return;
         }
         DriveCollege dc = new DriveCollege();
         dc.setDriveId(driveId);
@@ -271,6 +271,44 @@ public class EnrollmentService {
                 .stream()
                 .map(this::mapToResponse)
                 .collect(Collectors.toList());
+    }
+
+    // ── Get Drives for College ──────────────────────────
+
+    public List<DriveCollegeResponse> getDrivesForCollege(
+            Long collegeId, String callerRole) {
+        if (!"COLLEGE_ADMIN".equals(callerRole)
+                && !"SUPER_ADMIN".equals(callerRole)) {
+            throw new AccessDeniedException(
+                "Only College Admin can view assigned drives");
+        }
+        return driveCollegeRepository.findByCollegeId(collegeId)
+                .stream()
+                .map(dc -> {
+                    DriveCollegeResponse r = new DriveCollegeResponse();
+                    r.setId(dc.getId());
+                    r.setDriveId(dc.getDriveId());
+                    r.setCollegeId(dc.getCollegeId());
+                    r.setAssignedAt(dc.getAssignedAt());
+                    return r;
+                })
+                .collect(java.util.stream.Collectors.toList());
+    }
+
+    // ── Get All Drive Assignments ───────────────────────
+
+    public List<DriveCollegeResponse> getAllDriveAssignments() {
+        return driveCollegeRepository.findAll()
+                .stream()
+                .map(dc -> {
+                    DriveCollegeResponse r = new DriveCollegeResponse();
+                    r.setId(dc.getId());
+                    r.setDriveId(dc.getDriveId());
+                    r.setCollegeId(dc.getCollegeId());
+                    r.setAssignedAt(dc.getAssignedAt());
+                    return r;
+                })
+                .collect(java.util.stream.Collectors.toList());
     }
 
     // ── Helper ───────────────────────────────────────────

@@ -10,6 +10,8 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.util.List;
+import java.util.Map;
+import com.recruitr.enrollment.exception.BadRequestException;
 
 @RestController
 @RequestMapping("/api/v1")
@@ -26,6 +28,24 @@ public class EnrollmentController {
             @RequestHeader("X-User-Role") String role) {
         enrollmentService.assignCollegeToDrive(
                 driveId, collegeId, role);
+        return ResponseEntity.status(HttpStatus.CREATED).build();
+    }
+
+    // Assign college to drive via param or payload (COMPANY_ADMIN)
+    @PostMapping("/enrollment/drive/{driveId}/colleges")
+    public ResponseEntity<Void> assignCollegeViaPayloadOrParam(
+            @PathVariable Long driveId,
+            @RequestParam(value = "collegeId", required = false) Long queryCollegeId,
+            @RequestBody(required = false) Map<String, Object> body,
+            @RequestHeader("X-User-Role") String role) {
+        Long targetCollegeId = queryCollegeId;
+        if (targetCollegeId == null && body != null && body.containsKey("collegeId")) {
+            targetCollegeId = Long.valueOf(body.get("collegeId").toString());
+        }
+        if (targetCollegeId == null) {
+            throw new BadRequestException("collegeId is required");
+        }
+        enrollmentService.assignCollegeToDrive(driveId, targetCollegeId, role);
         return ResponseEntity.status(HttpStatus.CREATED).build();
     }
 
@@ -96,5 +116,23 @@ public class EnrollmentController {
         return ResponseEntity.ok(
                 enrollmentService.getEnrollmentsForStudent(
                     studentId));
+    }
+
+    // Get drives assigned to a college (COLLEGE_ADMIN)
+    @GetMapping("/enrollment/college/{collegeId}/drives")
+    public ResponseEntity<List<DriveCollegeResponse>>
+            getCollegeDrives(
+            @PathVariable Long collegeId,
+            @RequestHeader("X-User-Role") String role) {
+        return ResponseEntity.ok(
+                enrollmentService.getDrivesForCollege(
+                    collegeId, role));
+    }
+
+    // List all drive-college assignments (COMPANY_ADMIN / SUPER_ADMIN)
+    @GetMapping("/enrollment/drives")
+    public ResponseEntity<List<DriveCollegeResponse>> getAllDriveAssignments() {
+        return ResponseEntity.ok(
+                enrollmentService.getAllDriveAssignments());
     }
 }
