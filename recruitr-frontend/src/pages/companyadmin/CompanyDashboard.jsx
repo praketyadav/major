@@ -31,31 +31,31 @@ const { Option } = Select;
 // DESIGN SYSTEM — DARK THEME TOKENS
 // ═══════════════════════════════════════════════════════════════════
 const theme = {
-  bg:             '#09090B',
-  surface:        '#09090B',
-  surfaceElevated:'#121216',
-  surfaceHover:   '#18181B',
-  border:         '#27272A',
-  borderLight:    'rgba(255,255,255,0.06)',
-  primary:        '#3B82F6',
-  primaryHover:   '#2563EB',
-  primaryGlow:    'rgba(30, 58, 138, 0.5)',
-  accent:         '#10B981',
-  accentGlow:     'rgba(16, 185, 129, 0.12)',
-  danger:         '#EF4444',
-  dangerGlow:     'rgba(239, 68, 68, 0.12)',
-  warning:        '#F59E0B',
-  warningGlow:    'rgba(245, 158, 11, 0.12)',
-  textPrimary:    '#FAFAFA',
-  textSecondary:  '#A1A1AA',
-  textMuted:      '#71717A',
-  radius:         '6px',
-  radiusLg:       '8px',
-  radiusXl:       '12px',
-  shadow:         '0 1px 3px rgba(0,0,0,0.3)',
-  shadowLg:       '0 4px 16px rgba(0,0,0,0.4)',
-  transition:     'all 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
-  font:           "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+  bg: '#09090B',
+  surface: '#09090B',
+  surfaceElevated: '#121216',
+  surfaceHover: '#18181B',
+  border: '#27272A',
+  borderLight: 'rgba(255,255,255,0.06)',
+  primary: '#3B82F6',
+  primaryHover: '#2563EB',
+  primaryGlow: 'rgba(30, 58, 138, 0.5)',
+  accent: '#10B981',
+  accentGlow: 'rgba(16, 185, 129, 0.12)',
+  danger: '#EF4444',
+  dangerGlow: 'rgba(239, 68, 68, 0.12)',
+  warning: '#F59E0B',
+  warningGlow: 'rgba(245, 158, 11, 0.12)',
+  textPrimary: '#FAFAFA',
+  textSecondary: '#A1A1AA',
+  textMuted: '#71717A',
+  radius: '6px',
+  radiusLg: '8px',
+  radiusXl: '12px',
+  shadow: '0 1px 3px rgba(0,0,0,0.3)',
+  shadowLg: '0 4px 16px rgba(0,0,0,0.4)',
+  transition: 'all 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
+  font: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
 };
 
 // ── Section keys ───────────────────────────────────────────────────
@@ -68,11 +68,11 @@ const SECTIONS = {
 };
 
 const sectionMeta = {
-  [SECTIONS.DRIVES]:    { icon: <IdcardOutlined />,        label: 'My Drives',     desc: 'Create and manage recruitment drives' },
-  [SECTIONS.QUESTIONS]: { icon: <FileTextOutlined />,      label: 'Question Bank', desc: 'Curate your assessment library' },
-  [SECTIONS.ROUNDS]:    { icon: <OrderedListOutlined />,   label: 'Rounds',        desc: 'Configure drive rounds & assignments' },
-  [SECTIONS.RESULTS]:   { icon: <BarChartOutlined />,      label: 'Results',       desc: 'Review scores and advance candidates' },
-  [SECTIONS.SHORTLIST]: { icon: <TrophyOutlined />,        label: 'Shortlist',     desc: 'Top-performing candidates' },
+  [SECTIONS.DRIVES]: { icon: <IdcardOutlined />, label: 'My Drives', desc: 'Create and manage recruitment drives' },
+  [SECTIONS.QUESTIONS]: { icon: <FileTextOutlined />, label: 'Question Bank', desc: 'Curate your assessment library' },
+  [SECTIONS.ROUNDS]: { icon: <OrderedListOutlined />, label: 'Rounds', desc: 'Configure drive rounds & assignments' },
+  [SECTIONS.RESULTS]: { icon: <BarChartOutlined />, label: 'Results', desc: 'Review scores and advance candidates' },
+  [SECTIONS.SHORTLIST]: { icon: <TrophyOutlined />, label: 'Shortlist', desc: 'Top-performing candidates' },
 };
 
 // ── Reusable style fragments ──────────────────────────────────────
@@ -177,6 +177,15 @@ const MyDrivesSection = ({ onManageRounds, refreshKey }) => {
   const [form] = Form.useForm();
   const [filterText, setFilterText] = useState('');
 
+  // ── Assign College state ──
+  const [assignModalOpen, setAssignModalOpen] = useState(false);
+  const [assignDriveId, setAssignDriveId] = useState(null);
+  const [assignDriveTitle, setAssignDriveTitle] = useState('');
+  const [assignSubmitting, setAssignSubmitting] = useState(false);
+  const [colleges, setColleges] = useState([]);
+  const [collegesLoading, setCollegesLoading] = useState(false);
+  const [assignForm] = Form.useForm();
+
   const fetchDrives = useCallback(async () => {
     setLoading(true);
     try {
@@ -241,11 +250,51 @@ const MyDrivesSection = ({ onManageRounds, refreshKey }) => {
     }
   };
 
+  // ── Fetch colleges for assignment ──
+  const fetchColleges = useCallback(async () => {
+    setCollegesLoading(true);
+    try {
+      const response = await axiosInstance.get('/api/v1/users?role=COLLEGE_ADMIN');
+      const collegeList = Array.isArray(response.data) ? response.data : response.data?.content || [];
+      setColleges(collegeList);
+    } catch (e) {
+      console.error('Failed to fetch colleges:', e);
+      message.error(e.response?.data?.error || e.response?.data?.message || 'Failed to fetch colleges. Ensure the auth-service is running with latest code.');
+      setColleges([]);
+    } finally {
+      setCollegesLoading(false);
+    }
+  }, []);
+
+  const openAssignModal = (record) => {
+    setAssignDriveId(record.id);
+    setAssignDriveTitle(record.title);
+    assignForm.resetFields();
+    setAssignModalOpen(true);
+    fetchColleges();
+  };
+
+  const handleAssignCollege = async () => {
+    try {
+      const values = await assignForm.validateFields();
+      setAssignSubmitting(true);
+      await axiosInstance.post(`/api/v1/enrollment/drive/${assignDriveId}/college/${values.collegeId}`);
+      message.success('College assigned to drive successfully');
+      assignForm.resetFields();
+      setAssignModalOpen(false);
+    } catch (e) {
+      if (e.errorFields) return;
+      message.error(e.response?.data?.error || e.response?.data?.message || 'Failed to assign college');
+    } finally {
+      setAssignSubmitting(false);
+    }
+  };
+
   const statusTag = (s) => {
     const map = {
       PUBLISHED: { color: '#10B981', bg: 'rgba(16, 185, 129, 0.12)', border: 'rgba(16, 185, 129, 0.25)', label: 'Published' },
-      CLOSED:    { color: '#EF4444', bg: 'rgba(239, 68, 68, 0.12)', border: 'rgba(239, 68, 68, 0.25)', label: 'Closed' },
-      DRAFT:     { color: '#F59E0B', bg: 'rgba(245, 158, 11, 0.12)', border: 'rgba(245, 158, 11, 0.25)', label: 'Draft' },
+      CLOSED: { color: '#EF4444', bg: 'rgba(239, 68, 68, 0.12)', border: 'rgba(239, 68, 68, 0.25)', label: 'Closed' },
+      DRAFT: { color: '#F59E0B', bg: 'rgba(245, 158, 11, 0.12)', border: 'rgba(245, 158, 11, 0.25)', label: 'Draft' },
     };
     const cfg = map[s] || map.DRAFT;
     return (
@@ -311,6 +360,10 @@ const MyDrivesSection = ({ onManageRounds, refreshKey }) => {
           {record.status === 'PUBLISHED' && (
             <Button size="small" style={{ ...btnDanger, height: 30, padding: '0 10px', fontSize: 12 }} icon={<CloseCircleOutlined />}
               onClick={() => closeDrive(record.id)}>Close</Button>
+          )}
+          {record.status === 'PUBLISHED' && (
+            <Button size="small" style={{ ...btnGhost, height: 30, padding: '0 10px', fontSize: 12, color: '#10B981', borderColor: 'rgba(16, 185, 129, 0.35)' }} icon={<TeamOutlined />}
+              onClick={() => openAssignModal(record)}>Assign</Button>
           )}
           {record.status === 'DRAFT' && (
             <Popconfirm title="Delete this drive?" onConfirm={() => deleteDrive(record.id)}
@@ -551,6 +604,43 @@ const MyDrivesSection = ({ onManageRounds, refreshKey }) => {
           <Form.Item style={{ marginBottom: 0 }}>
             <Button style={{ ...btnPrimary, width: '100%', height: 42 }} htmlType="submit" loading={submitting}>
               Create Drive
+            </Button>
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* ── Assign College to Drive Modal ── */}
+      <Modal
+        title={<span style={{ color: theme.textPrimary, fontWeight: 700, fontSize: 18 }}>Assign College to Drive</span>}
+        open={assignModalOpen}
+        onCancel={() => { assignForm.resetFields(); setAssignModalOpen(false); }}
+        footer={null} destroyOnClose width={480}
+        styles={{ header: { background: theme.surface, borderBottom: `1px solid ${theme.border}` }, body: { background: theme.surface }, content: { background: theme.surface, border: `1px solid ${theme.border}`, borderRadius: theme.radiusLg } }}
+      >
+        <div style={{ marginBottom: 16, padding: '12px 16px', background: '#18181B', borderRadius: 8, border: '1px solid #27272A' }}>
+          <span style={{ color: '#71717A', fontSize: 11, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>TARGET DRIVE</span>
+          <div style={{ color: '#FAFAFA', fontSize: 15, fontWeight: 600, marginTop: 4 }}>{assignDriveTitle || `Drive #${assignDriveId}`}</div>
+        </div>
+        <Form form={assignForm} layout="vertical" onFinish={handleAssignCollege} className="dark-form">
+          <Form.Item name="collegeId" label={<span style={{ color: theme.textSecondary }}>Select College</span>} rules={[{ required: true, message: 'Please select a college' }]}>
+            <Select
+              placeholder="Search for a college..."
+              showSearch
+              optionFilterProp="label"
+              loading={collegesLoading}
+              className="dark-select"
+              popupClassName="dark-dropdown"
+              style={{ height: 42 }}
+              notFoundContent={collegesLoading ? <Spin size="small" /> : <span style={{ color: '#71717A', padding: 12 }}>No colleges found</span>}
+              options={colleges.map(c => ({
+                value: c.id,
+                label: `${c.name} — ${c.email} (ID: ${c.id})`,
+              }))}
+            />
+          </Form.Item>
+          <Form.Item style={{ marginBottom: 0 }}>
+            <Button style={{ ...btnPrimary, width: '100%', height: 42 }} htmlType="submit" loading={assignSubmitting}>
+              Assign College
             </Button>
           </Form.Item>
         </Form>
