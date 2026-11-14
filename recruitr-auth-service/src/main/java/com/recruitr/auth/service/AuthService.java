@@ -39,19 +39,17 @@ public class AuthService {
         String token = jwtUtil.generateToken(
                 user.getId(),
                 user.getEmail(),
-                user.getRole().name()
-        );
+                user.getRole().name());
 
         return new LoginResponse(
                 token,
                 user.getRole().name(),
                 user.getId(),
-                user.getName()
-        );
+                user.getName());
     }
 
     public UserResponse register(RegisterRequest request,
-                                  String callerRole) {
+            String callerRole) {
         // Only SUPER_ADMIN can create SUPER_ADMIN,
         // COMPANY_ADMIN, COLLEGE_ADMIN accounts
         // Only COLLEGE_ADMIN can create STUDENT accounts
@@ -59,29 +57,29 @@ public class AuthService {
             if (!"COLLEGE_ADMIN".equals(callerRole)
                     && !"SUPER_ADMIN".equals(callerRole)) {
                 throw new AccessDeniedException(
-                    "Only College Admin can register students");
+                        "Only College Admin can register students");
             }
         } else if (request.getRole() == Role.SUPER_ADMIN) {
             throw new AccessDeniedException(
-                "Cannot create another Super Admin");
+                    "Cannot create another Super Admin");
         } else {
             if (!"SUPER_ADMIN".equals(callerRole)) {
                 throw new AccessDeniedException(
-                    "Only Super Admin can register "
-                        + request.getRole());
+                        "Only Super Admin can register "
+                                + request.getRole());
             }
         }
 
         if (userRepository.existsByEmail(request.getEmail())) {
             throw new UserAlreadyExistsException(
                     "User with email " + request.getEmail()
-                        + " already exists");
+                            + " already exists");
         }
 
         if (userRepository.existsBySapId(request.getSapId())) {
             throw new UserAlreadyExistsException(
                     "User with SAP ID " + request.getSapId()
-                        + " already exists");
+                            + " already exists");
         }
 
         User user = new User();
@@ -101,7 +99,7 @@ public class AuthService {
     public UserResponse getUserById(Long id, String callerRole) {
         if (!"SUPER_ADMIN".equals(callerRole)) {
             throw new AccessDeniedException(
-                "Only Super Admin can view user details");
+                    "Only Super Admin can view user details");
         }
         User user = userRepository.findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException(
@@ -119,7 +117,7 @@ public class AuthService {
     public UserResponse deactivateUser(Long id, String callerRole) {
         if (!"SUPER_ADMIN".equals(callerRole)) {
             throw new AccessDeniedException(
-                "Only Super Admin can deactivate accounts");
+                    "Only Super Admin can deactivate accounts");
         }
         User user = userRepository.findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException(
@@ -132,7 +130,7 @@ public class AuthService {
     public UserResponse reactivateUser(Long id, String callerRole) {
         if (!"SUPER_ADMIN".equals(callerRole)) {
             throw new AccessDeniedException(
-                "Only Super Admin can reactivate accounts");
+                    "Only Super Admin can reactivate accounts");
         }
         User user = userRepository.findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException(
@@ -145,7 +143,7 @@ public class AuthService {
     public void resetPassword(Long id, String newPassword, String callerRole) {
         if (!"SUPER_ADMIN".equals(callerRole)) {
             throw new AccessDeniedException(
-                "Only Super Admin can reset user passwords");
+                    "Only Super Admin can reset user passwords");
         }
         User user = userRepository.findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException(
@@ -157,33 +155,46 @@ public class AuthService {
     public Map<String, Long> getAnalytics(String callerRole) {
         if (!"SUPER_ADMIN".equals(callerRole)) {
             throw new AccessDeniedException(
-                "Only Super Admin can view analytics");
+                    "Only Super Admin can view analytics");
         }
         long totalColleges = userRepository
-            .countByRole(Role.COLLEGE_ADMIN);
+                .countByRole(Role.COLLEGE_ADMIN);
         long totalCompanies = userRepository
-            .countByRole(Role.COMPANY_ADMIN);
+                .countByRole(Role.COMPANY_ADMIN);
         long totalStudents = userRepository
-            .countByRole(Role.STUDENT);
+                .countByRole(Role.STUDENT);
 
         return Map.of(
-            "totalColleges", totalColleges,
-            "totalCompanies", totalCompanies,
-            "totalStudents", totalStudents
-        );
+                "totalColleges", totalColleges,
+                "totalCompanies", totalCompanies,
+                "totalStudents", totalStudents);
     }
 
     public java.util.List<UserResponse> getUsersByRole(
             String roleFilter, String callerRole) {
-        if (!"SUPER_ADMIN".equals(callerRole)) {
+        if (!"SUPER_ADMIN".equals(callerRole)
+                && !"COMPANY_ADMIN".equals(callerRole)) {
             throw new AccessDeniedException(
-                "Only Super Admin can list users");
+                    "Only Super Admin or Company Admin can list users");
         }
         Role role = Role.valueOf(roleFilter);
         return userRepository.findByRole(role).stream()
                 .map(this::mapToResponse)
                 .collect(java.util.stream.Collectors
-                    .toList());
+                        .toList());
+    }
+
+    public java.util.List<UserResponse> getUsersByCollegeId(
+            Long collegeId, String callerRole) {
+        if (!"COLLEGE_ADMIN".equals(callerRole)
+                && !"SUPER_ADMIN".equals(callerRole)) {
+            throw new AccessDeniedException(
+                    "Only College Admin can view college students");
+        }
+        return userRepository.findByCollegeId(collegeId).stream()
+                .map(this::mapToResponse)
+                .collect(java.util.stream.Collectors
+                        .toList());
     }
 
     private UserResponse mapToResponse(User user) {
