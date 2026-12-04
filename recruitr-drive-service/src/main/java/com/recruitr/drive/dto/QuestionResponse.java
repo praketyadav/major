@@ -16,4 +16,6 @@ public class QuestionResponse {
     private String correctOption;
     private Double marks;
     private String tags;
+    private String testCasesJson;
+    private String starterCode;
 }

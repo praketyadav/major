@@ -44,4 +44,10 @@ public class Question {
     private Double marks;
 
     private String tags;
+
+    @Column(name = "test_cases_json", columnDefinition = "TEXT")
+    private String testCasesJson;
+
+    @Column(name = "starter_code", columnDefinition = "TEXT")
+    private String starterCode;
 }

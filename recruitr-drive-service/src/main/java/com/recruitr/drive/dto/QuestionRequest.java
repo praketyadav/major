@@ -23,4 +23,6 @@ public class QuestionRequest {
     private Double marks;
 
     private String tags;
+    private String testCasesJson;
+    private String starterCode;
 }
