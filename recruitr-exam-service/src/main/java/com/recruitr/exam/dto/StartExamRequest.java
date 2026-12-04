@@ -5,7 +5,7 @@ import lombok.Data;
 
 @Data
 public class StartExamRequest {
-    @NotNull(message = "Student ID is required")
+    // Optional when X-User-Id header is provided by the gateway
     private Long studentId;
 
     @NotNull(message = "Round ID is required")

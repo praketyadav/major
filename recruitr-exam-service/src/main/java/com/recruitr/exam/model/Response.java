@@ -28,6 +28,9 @@ public class Response {
             columnDefinition = "TEXT")
     private String subjectiveAnswer;
 
+    @Column(name = "code_language")
+    private String codeLanguage;
+
     @Column(name = "answered_at")
     private LocalDateTime answeredAt;
 

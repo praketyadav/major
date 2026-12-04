@@ -7,4 +7,5 @@ public class StudentResponseDto {
     private Long questionId;
     private String selectedOption;
     private String subjectiveAnswer;
+    private String codeLanguage;
 }
