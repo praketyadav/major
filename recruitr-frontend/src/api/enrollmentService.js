@@ -25,10 +25,14 @@ const enrollmentService = {
   /**
    * Enroll a single student in a drive round
    * @param {number} driveId
-   * @param {Object} payload - { studentId, roundId }
+   * @param {Object} payload - { studentId, roundId, driveId? }
    */
   enrollSingleStudent: (driveId, payload) =>
-    axiosInstance.post(`/api/v1/enrollment/drive/${driveId}/students`, payload),
+    axiosInstance.post(`/api/v1/enrollment/drive/${Number(driveId)}/students`, {
+      studentId: Number(payload.studentId),
+      driveId: Number(payload.driveId ?? driveId),
+      roundId: Number(payload.roundId),
+    }),
 
   /**
    * Bulk enroll students via CSV upload

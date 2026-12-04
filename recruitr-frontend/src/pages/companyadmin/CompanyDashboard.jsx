@@ -3,7 +3,7 @@ import {
   Layout, Typography, Table, Modal, Form, Input, Select,
   Button, Tag, Alert, Statistic, Popconfirm, Checkbox,
   Space, Spin, InputNumber, Menu, message, Tooltip, Badge,
-  ConfigProvider,
+  ConfigProvider, Switch,
 } from 'antd';
 import {
   IdcardOutlined, BankOutlined, OrderedListOutlined,
@@ -13,7 +13,7 @@ import {
   SettingOutlined, FileTextOutlined, TeamOutlined,
   SearchOutlined, ReloadOutlined, BellOutlined,
   AppstoreOutlined, EditOutlined, InboxOutlined,
-  DownloadOutlined, ThunderboltOutlined,
+  DownloadOutlined, ThunderboltOutlined, CodeOutlined,
 } from '@ant-design/icons';
 import { useAuth } from '../../auth/AuthContext';
 import NotificationBell from '../../components/NotificationBell';
@@ -652,12 +652,16 @@ const MyDrivesSection = ({ onManageRounds, refreshKey }) => {
 // ═══════════════════════════════════════════════════════════════════
 // SECTION 2 — QUESTION BANK
 // ═══════════════════════════════════════════════════════════════════
+const DEFAULT_TEST_CASE = { input: '', expectedOutput: '', isHidden: false };
+
 const QuestionBankSection = () => {
   const [questions, setQuestions] = useState([]);
   const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
+  const [editingQuestion, setEditingQuestion] = useState(null);
   const [submitting, setSubmitting] = useState(false);
   const [questionType, setQuestionType] = useState('MCQ');
+  const [testCases, setTestCases] = useState([{ ...DEFAULT_TEST_CASE }]);
   const [filterText, setFilterText] = useState('');
   const [form] = Form.useForm();
 
@@ -677,7 +681,78 @@ const QuestionBankSection = () => {
     fetchQuestions();
   }, [fetchQuestions]);
 
+  const openAddModal = () => {
+    setEditingQuestion(null);
+    form.resetFields();
+    form.setFieldsValue({ questionType: 'MCQ', marks: 1 });
+    setQuestionType('MCQ');
+    setTestCases([{ ...DEFAULT_TEST_CASE }]);
+    setModalOpen(true);
+  };
+
+  const openEditModal = (record) => {
+    setEditingQuestion(record);
+    const qType = record.questionType || 'MCQ';
+    setQuestionType(qType);
+    let parsedCases = [{ ...DEFAULT_TEST_CASE }];
+    if (record.testCasesJson) {
+      try {
+        const arr = JSON.parse(record.testCasesJson);
+        if (Array.isArray(arr) && arr.length > 0) {
+          parsedCases = arr.map((tc) => ({
+            input: tc.input ?? '',
+            expectedOutput: tc.expectedOutput ?? '',
+            isHidden: Boolean(tc.isHidden),
+          }));
+        }
+      } catch {
+        parsedCases = [{ ...DEFAULT_TEST_CASE }];
+      }
+    }
+    setTestCases(parsedCases);
+    form.setFieldsValue({
+      questionText: record.questionText,
+      questionType: qType,
+      marks: record.marks,
+      tags: record.tags || '',
+      optionA: record.optionA || '',
+      optionB: record.optionB || '',
+      optionC: record.optionC || '',
+      optionD: record.optionD || '',
+      correctOption: record.correctOption || undefined,
+      starterCode: record.starterCode || '',
+    });
+    setModalOpen(true);
+  };
+
+  const closeQuestionModal = () => {
+    form.resetFields();
+    setEditingQuestion(null);
+    setQuestionType('MCQ');
+    setTestCases([{ ...DEFAULT_TEST_CASE }]);
+    setModalOpen(false);
+  };
+
+  const updateTestCaseField = (idx, field, val) => {
+    setTestCases((prev) => prev.map((tc, i) => (i === idx ? { ...tc, [field]: val } : tc)));
+  };
+
+  const addTestCaseRow = () => {
+    setTestCases((prev) => [...prev, { ...DEFAULT_TEST_CASE }]);
+  };
+
+  const removeTestCaseRow = (idx) => {
+    setTestCases((prev) => (prev.length <= 1 ? prev : prev.filter((_, i) => i !== idx)));
+  };
+
   const handleCreate = async (values) => {
+    if (values.questionType === 'CODING') {
+      const validCases = testCases.filter((tc) => tc.expectedOutput.trim() !== '' || tc.input.trim() !== '');
+      if (validCases.length === 0) {
+        message.error('Please add at least one test case with expected output');
+        return;
+      }
+    }
     setSubmitting(true);
     try {
       const body = {
@@ -692,15 +767,27 @@ const QuestionBankSection = () => {
         body.optionC = values.optionC ? values.optionC.trim() : '';
         body.optionD = values.optionD ? values.optionD.trim() : '';
         body.correctOption = values.correctOption;
+      } else if (values.questionType === 'CODING') {
+        body.testCasesJson = JSON.stringify(
+          testCases.map((tc) => ({
+            input: tc.input ?? '',
+            expectedOutput: tc.expectedOutput ?? '',
+            isHidden: Boolean(tc.isHidden),
+          }))
+        );
+        body.starterCode = values.starterCode || '';
       }
-      await questionService.createQuestion(body);
-      message.success('Question added to bank successfully');
-      form.resetFields();
-      setQuestionType('MCQ');
-      setModalOpen(false);
+      if (editingQuestion) {
+        await questionService.updateQuestion(editingQuestion.id, body);
+        message.success('Question updated successfully');
+      } else {
+        await questionService.createQuestion(body);
+        message.success('Question added to bank successfully');
+      }
+      closeQuestionModal();
       fetchQuestions();
     } catch (e) {
-      message.error(e.response?.data?.error || e.response?.data?.message || e.message || 'Failed to create question');
+      message.error(e.response?.data?.error || e.response?.data?.message || e.message || 'Failed to save question');
     } finally {
       setSubmitting(false);
     }
@@ -717,12 +804,35 @@ const QuestionBankSection = () => {
   };
 
   const typeTag = (t) => {
-    const isMCQ = t === 'MCQ';
+    const cfgMap = {
+      MCQ: {
+        color: '#60A5FA',
+        bg: 'rgba(59, 130, 246, 0.15)',
+        border: 'rgba(59, 130, 246, 0.3)',
+        dot: '#3B82F6',
+        label: 'MCQ',
+      },
+      CODING: {
+        color: '#34D399',
+        bg: 'rgba(16, 185, 129, 0.15)',
+        border: 'rgba(16, 185, 129, 0.3)',
+        dot: '#10B981',
+        label: 'Coding',
+      },
+      SUBJECTIVE: {
+        color: '#C084FC',
+        bg: 'rgba(168, 85, 247, 0.15)',
+        border: 'rgba(168, 85, 247, 0.3)',
+        dot: '#A855F7',
+        label: 'Subjective',
+      },
+    };
+    const cfg = cfgMap[t] || cfgMap.SUBJECTIVE;
     return (
       <span style={{
-        color: isMCQ ? '#60A5FA' : '#C084FC',
-        backgroundColor: isMCQ ? 'rgba(59, 130, 246, 0.15)' : 'rgba(168, 85, 247, 0.15)',
-        border: `1px solid ${isMCQ ? 'rgba(59, 130, 246, 0.3)' : 'rgba(168, 85, 247, 0.3)'}`,
+        color: cfg.color,
+        backgroundColor: cfg.bg,
+        border: `1px solid ${cfg.border}`,
         padding: '3px 10px',
         borderRadius: 9999,
         fontSize: 11,
@@ -735,9 +845,9 @@ const QuestionBankSection = () => {
       }}>
         <span style={{
           width: 6, height: 6, borderRadius: '50%',
-          backgroundColor: isMCQ ? '#3B82F6' : '#A855F7',
+          backgroundColor: cfg.dot,
         }} />
-        {isMCQ ? 'MCQ' : 'Subjective'}
+        {cfg.label}
       </span>
     );
   };
@@ -812,19 +922,29 @@ const QuestionBankSection = () => {
       },
     },
     {
-      title: 'ACTIONS', key: 'actions', width: 110, align: 'right',
+      title: 'ACTIONS', key: 'actions', width: 175, align: 'right',
       render: (_, record) => (
-        <Popconfirm
-          title="Delete Question"
-          description="Are you sure you want to remove this question from the bank?"
-          onConfirm={() => deleteQuestion(record.id)}
-          okButtonProps={{ style: btnPrimary }}
-          cancelButtonProps={{ style: btnGhost }}
-        >
-          <Button size="small" style={{ ...btnDanger, height: 30, padding: '0 10px', fontSize: 12 }} icon={<DeleteOutlined />}>
-            Delete
+        <Space size={8}>
+          <Button
+            size="small"
+            style={{ ...btnGhost, height: 30, padding: '0 10px', fontSize: 12 }}
+            icon={<EditOutlined />}
+            onClick={() => openEditModal(record)}
+          >
+            Edit
           </Button>
-        </Popconfirm>
+          <Popconfirm
+            title="Delete Question"
+            description="Are you sure you want to remove this question from the bank?"
+            onConfirm={() => deleteQuestion(record.id)}
+            okButtonProps={{ style: btnPrimary }}
+            cancelButtonProps={{ style: btnGhost }}
+          >
+            <Button size="small" style={{ ...btnDanger, height: 30, padding: '0 10px', fontSize: 12 }} icon={<DeleteOutlined />}>
+              Delete
+            </Button>
+          </Popconfirm>
+        </Space>
       ),
     },
   ];
@@ -856,7 +976,7 @@ const QuestionBankSection = () => {
             Author, categorize, and organize MCQ and subjective questions for your assessment rounds.
           </p>
         </div>
-        <Button style={btnPrimary} icon={<PlusOutlined />} onClick={() => { form.setFieldsValue({ questionType: 'MCQ', marks: 1 }); setQuestionType('MCQ'); setModalOpen(true); }}>
+        <Button style={btnPrimary} icon={<PlusOutlined />} onClick={openAddModal}>
           Add Question
         </Button>
       </div>
@@ -995,7 +1115,7 @@ const QuestionBankSection = () => {
                     gap: 6,
                   }}
                   icon={<PlusOutlined />}
-                  onClick={() => { form.setFieldsValue({ questionType: 'MCQ', marks: 1 }); setQuestionType('MCQ'); setModalOpen(true); }}
+                  onClick={openAddModal}
                 >
                   Create First Question
                 </Button>
@@ -1005,14 +1125,14 @@ const QuestionBankSection = () => {
         />
       </div>
 
-      {/* Dynamic Add Question Modal */}
+      {/* Dynamic Add / Edit Question Modal */}
       <Modal
-        title={<span style={{ color: theme.textPrimary, fontWeight: 700, fontSize: 18 }}>Add New Question</span>}
+        title={<span style={{ color: theme.textPrimary, fontWeight: 700, fontSize: 18 }}>{editingQuestion ? 'Edit Question' : 'Add New Question'}</span>}
         open={modalOpen}
-        onCancel={() => { form.resetFields(); setQuestionType('MCQ'); setModalOpen(false); }}
+        onCancel={closeQuestionModal}
         footer={null}
         destroyOnClose
-        width={620}
+        width={questionType === 'CODING' ? 760 : 620}
         styles={{
           header: { background: theme.surface, borderBottom: `1px solid ${theme.border}` },
           body: { background: theme.surface },
@@ -1048,7 +1168,8 @@ const QuestionBankSection = () => {
                 popupClassName="dark-dropdown"
               >
                 <Option value="MCQ">MCQ (Multiple Choice)</Option>
-                <Option value="SUBJECTIVE">Subjective / Coding</Option>
+                <Option value="SUBJECTIVE">Subjective</Option>
+                <Option value="CODING">Coding (LeetCode IDE)</Option>
               </Select>
             </Form.Item>
 
@@ -1110,6 +1231,103 @@ const QuestionBankSection = () => {
                     <Option key={o} value={o}>Option {o}</Option>
                   ))}
                 </Select>
+              </Form.Item>
+            </div>
+          )}
+
+          {/* Dynamic Coding Test Cases Builder & Starter Code */}
+          {questionType === 'CODING' && (
+            <div style={{
+              background: '#121216',
+              border: '1px solid #27272A',
+              borderRadius: 8,
+              padding: 16,
+              marginBottom: 20,
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 700, color: '#34D399', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+                  <CodeOutlined />
+                  Test Cases Builder
+                </div>
+                <Button size="small" style={btnGhost} icon={<PlusOutlined />} onClick={addTestCaseRow}>
+                  Add Test Case
+                </Button>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginBottom: 16 }}>
+                {testCases.map((tc, idx) => (
+                  <div
+                    key={idx}
+                    style={{
+                      background: '#09090B',
+                      border: '1px solid #27272A',
+                      borderRadius: 8,
+                      padding: 12,
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                      <span style={{ color: '#A1A1AA', fontSize: 12, fontWeight: 600 }}>
+                        Test Case #{idx + 1}
+                      </span>
+                      <Space size={12}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <Switch
+                            size="small"
+                            checked={tc.isHidden}
+                            onChange={(checked) => updateTestCaseField(idx, 'isHidden', checked)}
+                          />
+                          <span style={{ color: tc.isHidden ? '#FBBF24' : '#71717A', fontSize: 11, fontWeight: 600 }}>
+                            {tc.isHidden ? 'Hidden Test Case' : 'Sample (Visible)'}
+                          </span>
+                        </div>
+                        <Button
+                          size="small"
+                          disabled={testCases.length <= 1}
+                          icon={<DeleteOutlined />}
+                          onClick={() => removeTestCaseRow(idx)}
+                          style={{ ...btnDanger, height: 26, padding: '0 8px', fontSize: 11 }}
+                        />
+                      </Space>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                      <div>
+                        <div style={{ color: '#71717A', fontSize: 11, marginBottom: 4 }}>Input (stdin)</div>
+                        <TextArea
+                          rows={2}
+                          className="dark-input"
+                          style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}
+                          placeholder="e.g. 153"
+                          value={tc.input}
+                          onChange={(e) => updateTestCaseField(idx, 'input', e.target.value)}
+                        />
+                      </div>
+                      <div>
+                        <div style={{ color: '#71717A', fontSize: 11, marginBottom: 4 }}>Expected Output</div>
+                        <TextArea
+                          rows={2}
+                          className="dark-input"
+                          style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}
+                          placeholder="e.g. Armstrong"
+                          value={tc.expectedOutput}
+                          onChange={(e) => updateTestCaseField(idx, 'expectedOutput', e.target.value)}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <Form.Item
+                name="starterCode"
+                label={<span style={{ color: theme.textSecondary }}>Starter Code Template (Optional)</span>}
+                style={{ marginBottom: 0 }}
+              >
+                <TextArea
+                  rows={4}
+                  className="dark-input"
+                  style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}
+                  placeholder="Optional starter code template shown in the candidate's IDE..."
+                />
               </Form.Item>
             </div>
           )}
@@ -1485,19 +1703,24 @@ const RoundsSection = ({ initialDriveId }) => {
       key: 'questionType',
       width: 110,
       render: (t) => {
-        const isMCQ = t === 'MCQ';
+        const map = {
+          MCQ: { color: '#60A5FA', bg: 'rgba(59, 130, 246, 0.15)', border: 'rgba(59, 130, 246, 0.3)', label: 'MCQ' },
+          CODING: { color: '#34D399', bg: 'rgba(16, 185, 129, 0.15)', border: 'rgba(16, 185, 129, 0.3)', label: 'Coding' },
+          SUBJECTIVE: { color: '#C084FC', bg: 'rgba(168, 85, 247, 0.15)', border: 'rgba(168, 85, 247, 0.3)', label: 'Subjective' },
+        };
+        const cfg = map[t] || map.SUBJECTIVE;
         return (
           <span style={{
-            color: isMCQ ? '#60A5FA' : '#C084FC',
-            backgroundColor: isMCQ ? 'rgba(59, 130, 246, 0.15)' : 'rgba(168, 85, 247, 0.15)',
-            border: `1px solid ${isMCQ ? 'rgba(59, 130, 246, 0.3)' : 'rgba(168, 85, 247, 0.3)'}`,
+            color: cfg.color,
+            backgroundColor: cfg.bg,
+            border: `1px solid ${cfg.border}`,
             padding: '2px 8px',
             borderRadius: 9999,
             fontSize: 10,
             fontWeight: 600,
             textTransform: 'uppercase',
           }}>
-            {isMCQ ? 'MCQ' : 'Subjective'}
+            {cfg.label}
           </span>
         );
       },
@@ -1972,6 +2195,7 @@ const RoundsSection = ({ initialDriveId }) => {
             <Option value="ALL">All Types</Option>
             <Option value="MCQ">MCQ Only</Option>
             <Option value="SUBJECTIVE">Subjective Only</Option>
+            <Option value="CODING">Coding Only</Option>
           </Select>
         </div>
 

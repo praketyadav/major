@@ -186,18 +186,37 @@ const AssignedDrivesSection = ({ userId, onEnrollStudents }) => {
     setLoading(true);
     try {
       const res = await enrollmentService.getAssignedDrives(userId);
-      const assignments = res.data || [];
+      const assignments = Array.isArray(res.data) ? res.data : res.data?.content || [];
       setDriveAssignments(assignments);
 
-      // Fetch drive details for each assignment
+      // Fetch drive details and rounds for each assignment
       const details = await Promise.allSettled(
-        assignments.map(a => axiosInstance.get(`/api/v1/drives/${a.driveId}`))
+        assignments.map(async (a) => {
+          const [driveRes, roundsRes] = await Promise.all([
+            axiosInstance.get(`/api/v1/drives/${a.driveId}`),
+            axiosInstance.get(`/api/v1/drives/${a.driveId}/rounds`).catch((err) => {
+              console.error(`Failed to fetch rounds for drive ${a.driveId}:`, err);
+              return { data: [] };
+            }),
+          ]);
+          return {
+            ...(driveRes.data || {}),
+            rounds: Array.isArray(roundsRes.data) ? roundsRes.data : [],
+          };
+        })
       );
-      setDriveDetails(details.map((d, i) => ({
-        ...assignments[i],
-        ...(d.status === 'fulfilled' ? d.value.data : {}),
-      })));
+      setDriveDetails(details.map((d, i) => {
+        if (d.status === 'rejected') {
+          console.error(`Failed to fetch drive details for driveId ${assignments[i].driveId}:`, d.reason);
+          return { ...assignments[i], rounds: [] };
+        }
+        return {
+          ...assignments[i],
+          ...d.value,
+        };
+      }));
     } catch (e) {
+      console.error('Failed to fetch assigned drives:', e);
       message.error(e.response?.data?.error || e.response?.data?.message || 'Failed to fetch assigned drives');
     } finally {
       setLoading(false);
@@ -207,10 +226,10 @@ const AssignedDrivesSection = ({ userId, onEnrollStudents }) => {
   useEffect(() => { fetchDrives(); }, [fetchDrives]);
 
   const filtered = driveDetails.filter(d =>
-    !filterText || (d.companyName || d.title || '').toLowerCase().includes(filterText.toLowerCase())
+    !filterText || (d.companyName || d.title || d.description || '').toLowerCase().includes(filterText.toLowerCase())
   );
 
-  const publishedCount = driveDetails.filter(d => d.published).length;
+  const publishedCount = driveDetails.filter(d => d.status === 'PUBLISHED' || d.published).length;
   const totalRounds = driveDetails.reduce((sum, d) => sum + (d.rounds?.length || 0), 0);
 
   const columns = [
@@ -219,15 +238,21 @@ const AssignedDrivesSection = ({ userId, onEnrollStudents }) => {
       render: (t, r) => (
         <div>
           <div style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 13 }}>{t || `Drive #${r.driveId}`}</div>
-          <div style={{ color: '#71717A', fontSize: 11 }}>{r.companyName || '-'}</div>
+          <div style={{ color: '#71717A', fontSize: 11 }}>{r.companyName || (r.companyId ? `Company #${r.companyId}` : '-')}</div>
         </div>
       ),
     },
     {
-      title: 'STATUS', dataIndex: 'published', key: 'status',
-      render: v => v
-        ? <Tag color="green" style={{ borderRadius: 9999, fontSize: 11 }}>Published</Tag>
-        : <Tag color="orange" style={{ borderRadius: 9999, fontSize: 11 }}>Draft</Tag>,
+      title: 'STATUS', dataIndex: 'status', key: 'status',
+      render: (s, r) => {
+        if (s === 'PUBLISHED' || r.published) {
+          return <Tag color="green" style={{ borderRadius: 9999, fontSize: 11 }}>Published</Tag>;
+        }
+        if (s === 'CLOSED') {
+          return <Tag color="red" style={{ borderRadius: 9999, fontSize: 11 }}>Closed</Tag>;
+        }
+        return <Tag color="orange" style={{ borderRadius: 9999, fontSize: 11 }}>{s || 'Draft'}</Tag>;
+      },
     },
     {
       title: 'ROUNDS', dataIndex: 'rounds', key: 'rounds',
@@ -473,13 +498,28 @@ const DriveEnrollmentsSection = ({ userId, selectedDrive }) => {
   const [uploading, setUploading] = useState(false);
   const [driveRounds, setDriveRounds] = useState([]);
 
-  // Fetch assigned drives for dropdown
+  // Fetch assigned drives for dropdown (enriched with drive titles)
   const fetchAssignedDrives = useCallback(async () => {
     try {
       const res = await enrollmentService.getAssignedDrives(userId);
-      setDriveAssignments(res.data || []);
+      const assignments = Array.isArray(res.data) ? res.data : res.data?.content || [];
+      const details = await Promise.allSettled(
+        assignments.map(a => axiosInstance.get(`/api/v1/drives/${a.driveId}`))
+      );
+      const enriched = assignments.map((a, i) => {
+        const result = details[i];
+        if (result.status === 'rejected') {
+          console.error(`Failed to fetch drive details for driveId ${a.driveId}:`, result.reason);
+          return a;
+        }
+        return {
+          ...a,
+          ...(result.value?.data || {}),
+        };
+      });
+      setDriveAssignments(enriched);
     } catch (e) {
-      // Silent — may not have drives
+      console.error('Failed to fetch assigned drives:', e);
     }
   }, [userId]);
 
@@ -489,17 +529,24 @@ const DriveEnrollmentsSection = ({ userId, selectedDrive }) => {
   useEffect(() => {
     if (selectedDrive?.driveId) {
       setSelectedDriveId(selectedDrive.driveId);
+      setRoundId(null);
     }
   }, [selectedDrive]);
 
   // Fetch drive rounds when drive selected
   useEffect(() => {
-    if (!selectedDriveId) return;
+    if (!selectedDriveId) {
+      setDriveRounds([]);
+      return;
+    }
     (async () => {
       try {
-        const res = await axiosInstance.get(`/api/v1/drives/${selectedDriveId}`);
-        setDriveRounds(res.data?.rounds || []);
-      } catch {
+        const res = await axiosInstance.get(`/api/v1/drives/${selectedDriveId}/rounds`);
+        const roundsList = Array.isArray(res.data) ? res.data : res.data?.content || [];
+        setDriveRounds(roundsList);
+      } catch (e) {
+        console.error(`Failed to fetch rounds for drive ${selectedDriveId}:`, e);
+        message.error(e.response?.data?.error || e.response?.data?.message || 'Failed to fetch drive rounds');
         setDriveRounds([]);
       }
     })();
@@ -513,6 +560,7 @@ const DriveEnrollmentsSection = ({ userId, selectedDrive }) => {
       const res = await enrollmentService.getEnrolledStudentsByDrive(selectedDriveId);
       setEnrolled(res.data || []);
     } catch (e) {
+      console.error(`Failed to fetch enrollments for drive ${selectedDriveId}:`, e);
       message.error(e.response?.data?.error || e.response?.data?.message || 'Failed to fetch enrollments');
     } finally {
       setLoading(false);
@@ -526,19 +574,32 @@ const DriveEnrollmentsSection = ({ userId, selectedDrive }) => {
     try {
       const res = await enrollmentService.getCollegeStudents(userId);
       setStudents(res.data || []);
-    } catch { /* silent */ }
+    } catch (e) {
+      console.error('Failed to fetch college students:', e);
+    }
   }, [userId]);
 
   useEffect(() => { fetchStudents(); }, [fetchStudents]);
+
+  const roundOptions = driveRounds.map(r => ({
+    value: r.id,
+    label: `Round ${r.roundNumber}: ${r.title}`,
+  }));
+
+  const driveOptions = driveAssignments.map(a => ({
+    value: a.driveId,
+    label: a.title ? `${a.title} (Drive #${a.driveId})` : `Drive #${a.driveId}`,
+  }));
 
   // Individual enroll
   const handleEnrollStudent = async () => {
     try {
       const values = await enrollForm.validateFields();
       setEnrollSubmitting(true);
-      await enrollmentService.enrollSingleStudent(selectedDriveId, {
-        studentId: values.studentId,
-        roundId: values.roundId,
+      await enrollmentService.enrollSingleStudent(Number(selectedDriveId), {
+        studentId: Number(values.studentId),
+        driveId: Number(selectedDriveId),
+        roundId: Number(values.roundId),
       });
       message.success('Student enrolled successfully');
       enrollForm.resetFields();
@@ -546,6 +607,7 @@ const DriveEnrollmentsSection = ({ userId, selectedDrive }) => {
       fetchEnrolled();
     } catch (e) {
       if (e.errorFields) return;
+      console.error('Enroll error:', e.response?.data || e);
       message.error(e.response?.data?.error || e.response?.data?.message || 'Failed to enroll student');
     } finally {
       setEnrollSubmitting(false);
@@ -634,16 +696,13 @@ const DriveEnrollmentsSection = ({ userId, selectedDrive }) => {
           <Select
             placeholder="Choose a drive"
             value={selectedDriveId}
-            onChange={v => { setSelectedDriveId(v); setRoundId(null); }}
+            onChange={v => { setSelectedDriveId(v); setRoundId(null); enrollForm.setFieldValue('roundId', undefined); }}
             style={{ width: '100%' }}
             className="dark-select"
             popupClassName="dark-dropdown"
             allowClear
-          >
-            {driveAssignments.map(a => (
-              <Option key={a.driveId} value={a.driveId}>Drive #{a.driveId}</Option>
-            ))}
-          </Select>
+            options={driveOptions}
+          />
         </div>
         <div style={{ flex: 1 }}>
           <label style={{ color: '#A1A1AA', fontSize: 11, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', display: 'block', marginBottom: 6 }}>
@@ -658,11 +717,8 @@ const DriveEnrollmentsSection = ({ userId, selectedDrive }) => {
             popupClassName="dark-dropdown"
             allowClear
             disabled={!selectedDriveId}
-          >
-            {driveRounds.map(r => (
-              <Option key={r.id} value={r.id}>{r.title || `Round ${r.roundNumber}`}</Option>
-            ))}
-          </Select>
+            options={roundOptions}
+          />
         </div>
       </div>
 
@@ -752,11 +808,8 @@ const DriveEnrollmentsSection = ({ userId, selectedDrive }) => {
               placeholder="Select round"
               className="dark-select"
               popupClassName="dark-dropdown"
-            >
-              {driveRounds.map(r => (
-                <Option key={r.id} value={r.id}>{r.title || `Round ${r.roundNumber}`}</Option>
-              ))}
-            </Select>
+              options={roundOptions}
+            />
           </Form.Item>
         </Form>
       </Modal>
