@@ -1,13 +1,20 @@
 package com.recruitr.exam.service;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.recruitr.exam.dto.*;
 import com.recruitr.exam.exception.*;
 import com.recruitr.exam.model.*;
 import com.recruitr.exam.repository.*;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestTemplate;
 
 import java.time.LocalDateTime;
@@ -22,6 +29,8 @@ public class ExamService {
     private final ResponseRepository responseRepository;
     private final AttemptLogRepository attemptLogRepository;
     private final RestTemplate restTemplate;
+    private final CodeExecutionService codeExecutionService;
+    private final ObjectMapper objectMapper;
 
     @Value("${services.enrollment-url}")
     private String enrollmentUrl;
@@ -32,165 +41,244 @@ public class ExamService {
     @Value("${services.results-url}")
     private String resultsUrl;
 
-    // ── Start Exam ───────────────────────────────────────
+    // ── Start or Resume Exam ─────────────────────────────
 
     @Transactional
     public StartExamResponse startExam(StartExamRequest request) {
+        return startExam(request, null, null);
+    }
 
-        // 1. Check eligibility via Enrollment Service
+    @Transactional
+    public StartExamResponse startExam(
+            StartExamRequest request, String headerUserId, String callerRole) {
+
+        Long studentId = resolveAndValidateStudentId(
+                request.getStudentId(), headerUserId, callerRole);
+        Long roundId = request.getRoundId();
+
+        // 1. Check existing session first (supports resume if IN_PROGRESS)
+        Optional<ExamSession> existingOpt = sessionRepository
+                .findByStudentIdAndRoundId(studentId, roundId);
+
+        if (existingOpt.isPresent()) {
+            ExamSession existing = existingOpt.get();
+            if (existing.getStatus() == SessionStatus.SUBMITTED
+                    || existing.getStatus() == SessionStatus.AUTO_SUBMITTED) {
+                throw new ConflictException(
+                        "Attempt already submitted for this student "
+                                + "and round. Re-attempting is not allowed.");
+            }
+        }
+
+        // 2. Check eligibility via Enrollment Service
         String eligibilityUrl = enrollmentUrl
-            + "/api/v1/eligibility/check?studentId="
-            + request.getStudentId()
-            + "&roundId=" + request.getRoundId();
+                + "/api/v1/eligibility/check?studentId="
+                + studentId
+                + "&roundId=" + roundId;
 
         Map<?, ?> eligibility = restTemplate.getForObject(
                 eligibilityUrl, Map.class);
 
         if (eligibility == null
-                || !Boolean.TRUE.equals(
-                    eligibility.get("eligible"))) {
+                || !Boolean.TRUE.equals(eligibility.get("eligible"))) {
             String reason = eligibility != null
-                ? (String) eligibility.get("reason")
-                : "Eligibility check failed";
+                    ? (String) eligibility.get("reason")
+                    : "Eligibility check failed";
             throw new AccessDeniedException(
-                "Student is not eligible: " + reason);
-        }
-
-        // 2. Check attempt locking
-        if (sessionRepository.existsByStudentIdAndRoundId(
-                request.getStudentId(), request.getRoundId())) {
-            throw new ConflictException(
-                "Attempt already exists for this student "
-                    + "and round. Re-attempting is not allowed.");
+                    "Student is not eligible: " + reason);
         }
 
         // 3. Fetch round details from Drive Service
-        String roundUrl = driveUrl
-            + "/api/v1/drives/0/rounds/"
-            + request.getRoundId();
-
-        Map<?, ?> roundData = restTemplate.getForObject(
-                roundUrl, Map.class);
+        Map<?, ?> roundData = fetchRoundData(roundId);
 
         Integer durationMinutes = roundData != null
-            ? (Integer) roundData.get("durationMinutes")
-            : 60;
+                && roundData.get("durationMinutes") != null
+                ? ((Number) roundData.get("durationMinutes")).intValue()
+                : 60;
 
-        Long driveId = roundData != null
-                && roundData.get("driveId") != null
-            ? Long.valueOf(roundData.get("driveId").toString())
-            : null;
+        Long driveId = roundData != null && roundData.get("driveId") != null
+                ? ((Number) roundData.get("driveId")).longValue()
+                : null;
 
-        // 4. Fetch questions for the round
-        String questionsUrl = driveUrl
-            + "/api/v1/drives/"
-            + (driveId != null ? driveId : "0")
-            + "/rounds/" + request.getRoundId()
-            + "/questions";
+        String roundTitle = roundData != null && roundData.get("title") != null
+                ? roundData.get("title").toString()
+                : "Round " + roundId;
 
-        List<?> rawQuestions = restTemplate.getForObject(
-                questionsUrl, List.class);
+        // 4. Fetch and deterministically shuffle questions
+        List<QuestionDto> questionDtos = fetchAndShuffleQuestions(
+                studentId, roundId, driveId);
 
-        List<Map<?, ?>> questions = rawQuestions != null
-            ? rawQuestions.stream()
-                .map(q -> (Map<?, ?>) q)
-                .collect(Collectors.toList())
-            : new ArrayList<>();
+        // 5. Create new session or resume existing IN_PROGRESS session
+        ExamSession session;
+        List<StudentResponseDto> savedResponses;
+        if (existingOpt.isPresent()) {
+            session = existingOpt.get();
+            savedResponses = responseRepository.findBySessionId(session.getId())
+                    .stream()
+                    .map(this::mapResponseToDto)
+                    .collect(Collectors.toList());
+        } else {
+            ExamSession newSession = new ExamSession();
+            newSession.setStudentId(studentId);
+            newSession.setRoundId(roundId);
+            newSession.setStatus(SessionStatus.IN_PROGRESS);
+            newSession.setTabSwitchCount(0);
+            newSession.setFullscreenExitCount(0);
+            session = sessionRepository.saveAndFlush(newSession);
+            savedResponses = Collections.emptyList();
 
-        // 5. Shuffle using Fisher-Yates seeded with studentId
-        List<Map<?, ?>> shuffled = new ArrayList<>(questions);
-        Random rng = new Random(request.getStudentId());
-        for (int i = shuffled.size() - 1; i > 0; i--) {
-            int j = rng.nextInt(i + 1);
-            Map<?, ?> temp = shuffled.get(i);
-            shuffled.set(i, shuffled.get(j));
-            shuffled.set(j, temp);
+            logEvent(session.getId(), EventType.EXAM_STARTED,
+                    "Exam started for student " + studentId);
         }
 
-        // 6. Create exam session
-        ExamSession session = new ExamSession();
-        session.setStudentId(request.getStudentId());
-        session.setRoundId(request.getRoundId());
-        session.setStatus(SessionStatus.IN_PROGRESS);
-        session.setTabSwitchCount(0);
-        session.setFullscreenExitCount(0);
-        ExamSession saved = sessionRepository.save(session);
-
-        // 7. Log EXAM_STARTED event
-        logEvent(saved.getId(), EventType.EXAM_STARTED,
-                "Exam started for student "
-                    + request.getStudentId());
-
-        // 8. Map questions to DTO — exclude correctOption
-        List<QuestionDto> questionDtos = shuffled.stream()
-            .map(q -> {
-                QuestionDto dto = new QuestionDto();
-                if (q.get("id") != null) {
-                    dto.setId(Long.valueOf(
-                        q.get("id").toString()));
-                }
-                dto.setQuestionText(
-                    (String) q.get("questionText"));
-                dto.setQuestionType(
-                    q.get("questionType") != null
-                        ? q.get("questionType").toString()
-                        : null);
-                dto.setOptionA((String) q.get("optionA"));
-                dto.setOptionB((String) q.get("optionB"));
-                dto.setOptionC((String) q.get("optionC"));
-                dto.setOptionD((String) q.get("optionD"));
-                if (q.get("marks") != null) {
-                    dto.setMarks(Double.valueOf(
-                        q.get("marks").toString()));
-                }
-                dto.setTags((String) q.get("tags"));
-                // correctOption intentionally excluded
-                return dto;
-            })
-            .collect(Collectors.toList());
-
-        // 9. Build response
+        // 6. Build response
         StartExamResponse response = new StartExamResponse();
-        response.setSessionId(saved.getId());
-        response.setRoundId(request.getRoundId());
+        response.setSessionId(session.getId());
+        response.setRoundId(roundId);
+        response.setDriveId(driveId);
+        response.setRoundTitle(roundTitle);
         response.setDurationMinutes(durationMinutes);
-        response.setStartedAt(saved.getStartedAt());
+        response.setStartedAt(session.getStartedAt());
+        response.setStatus(session.getStatus());
+        response.setTabSwitchCount(session.getTabSwitchCount());
+        response.setFullscreenExitCount(session.getFullscreenExitCount());
         response.setQuestions(questionDtos);
+        response.setSavedResponses(savedResponses);
         return response;
+    }
+
+    // ── Get Shuffled Questions for Session ───────────────
+
+    public List<QuestionDto> getQuestionsForSession(
+            Long sessionId, String headerUserId, String callerRole) {
+        ExamSession session = getSession(sessionId);
+        validateSessionOwner(session, headerUserId, callerRole);
+        Map<?, ?> roundData = fetchRoundData(session.getRoundId());
+        Long driveId = roundData != null && roundData.get("driveId") != null
+                ? ((Number) roundData.get("driveId")).longValue()
+                : null;
+        return fetchAndShuffleQuestions(
+                session.getStudentId(), session.getRoundId(), driveId);
+    }
+
+    // ── Get Sessions for Student ─────────────────────────
+
+    public List<ExamSession> getSessionsForStudent(
+            String headerUserId, String callerRole) {
+        Long studentId = resolveAndValidateStudentId(null, headerUserId, callerRole);
+        return sessionRepository.findByStudentId(studentId);
+    }
+
+    // ── Save / Upsert Single Response ────────────────────
+
+    @Transactional
+    public StudentResponseDto saveResponse(
+            Long sessionId, StudentResponseDto dto,
+            String headerUserId, String callerRole) {
+        if (dto == null || dto.getQuestionId() == null) {
+            throw new BadRequestException("questionId is required");
+        }
+        ExamSession session = findActiveSession(sessionId);
+        validateSessionOwner(session, headerUserId, callerRole);
+
+        StudentResponseDto saved = upsertResponse(sessionId, dto);
+        if (saved == null) {
+            StudentResponseDto cleared = new StudentResponseDto();
+            cleared.setQuestionId(dto.getQuestionId());
+            return cleared;
+        }
+        return saved;
+    }
+
+    // ── Run Code for CODING Question ─────────────────────
+
+    @Transactional
+    public RunCodeResponse runCode(
+            Long sessionId,
+            RunCodeRequest request,
+            String headerUserId,
+            String callerRole) {
+        ExamSession session = findActiveSession(sessionId);
+        validateSessionOwner(session, headerUserId, callerRole);
+
+        // Auto-save latest code and language to student response
+        StudentResponseDto saveDto = new StudentResponseDto();
+        saveDto.setQuestionId(request.getQuestionId());
+        saveDto.setSubjectiveAnswer(request.getSourceCode());
+        saveDto.setCodeLanguage(request.getLanguage());
+        upsertResponse(sessionId, saveDto);
+
+        Map<?, ?> roundData = fetchRoundData(session.getRoundId());
+        Long driveId = roundData != null && roundData.get("driveId") != null
+                ? ((Number) roundData.get("driveId")).longValue()
+                : null;
+
+        List<Map<?, ?>> questions = fetchRoundRawQuestions(session.getRoundId(), driveId);
+        Map<?, ?> targetQuestion = questions.stream()
+                .filter(q -> q.get("id") != null
+                        && Long.valueOf(q.get("id").toString()).equals(request.getQuestionId()))
+                .findFirst()
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "Question not found in round: " + request.getQuestionId()));
+
+        List<TestCaseDto> visibleCases = extractVisibleTestCases(
+                targetQuestion.get("testCasesJson"));
+
+        return codeExecutionService.runAgainstTestCases(
+                request.getLanguage(),
+                request.getSourceCode(),
+                visibleCases,
+                request.getCustomInput());
     }
 
     // ── Process Warning ──────────────────────────────────
 
     @Transactional
-    public WarningResponse processWarning(Long sessionId,
-            WarningRequest request) {
+    public WarningResponse processWarning(
+            Long sessionId, WarningRequest request) {
+        return processWarning(sessionId, request, null, null);
+    }
+
+    @Transactional
+    public WarningResponse processWarning(
+            Long sessionId, WarningRequest request,
+            String headerUserId, String callerRole) {
 
         ExamSession session = findActiveSession(sessionId);
+        validateSessionOwner(session, headerUserId, callerRole);
 
-        if ("TAB_SWITCH".equals(request.getWarningType())) {
-            session.setTabSwitchCount(
-                session.getTabSwitchCount() + 1);
+        String type = request != null ? request.resolveType() : null;
+        if (type == null || type.isBlank()) {
+            throw new BadRequestException("Violation type is required");
+        }
+        String extraMeta = (request.getMetadata() != null && !request.getMetadata().isBlank())
+                ? " (" + request.getMetadata() + ")"
+                : "";
+
+        if ("TAB_SWITCH".equals(type) || "TAB_SWITCHED".equals(type)) {
+            session.setTabSwitchCount(session.getTabSwitchCount() + 1);
             logEvent(sessionId, EventType.TAB_SWITCHED,
-                "Tab switch #" + session.getTabSwitchCount());
-        } else if ("FULLSCREEN_EXIT".equals(
-                request.getWarningType())) {
-            session.setFullscreenExitCount(
-                session.getFullscreenExitCount() + 1);
+                    "Tab switch #" + session.getTabSwitchCount() + extraMeta);
+        } else if ("FULLSCREEN_EXIT".equals(type)) {
+            session.setFullscreenExitCount(session.getFullscreenExitCount() + 1);
             logEvent(sessionId, EventType.FULLSCREEN_EXIT,
-                "Fullscreen exit #"
-                    + session.getFullscreenExitCount());
+                    "Fullscreen exit #" + session.getFullscreenExitCount() + extraMeta);
+        } else {
+            throw new BadRequestException("Unsupported violation type: " + type);
         }
 
         int totalWarnings = session.getTabSwitchCount()
                 + session.getFullscreenExitCount();
 
         logEvent(sessionId, EventType.WARNING_ISSUED,
-            "Total warnings: " + totalWarnings);
+                "Total warnings: " + totalWarnings);
 
         sessionRepository.save(session);
 
         WarningResponse response = new WarningResponse();
         response.setSessionId(sessionId);
+        response.setTabSwitchCount(session.getTabSwitchCount());
+        response.setFullscreenExitCount(session.getFullscreenExitCount());
         response.setTotalWarnings(totalWarnings);
 
         // Auto-submit if 3 or more total warnings
@@ -198,13 +286,12 @@ public class ExamService {
             autoSubmit(session);
             response.setAutoSubmitted(true);
             response.setMessage(
-                "Exam auto-submitted due to repeated "
-                    + "integrity violations.");
+                    "Exam auto-submitted due to repeated integrity violations.");
         } else {
             response.setAutoSubmitted(false);
             response.setMessage("Warning recorded. "
-                + (3 - totalWarnings)
-                + " warning(s) remaining before auto-submit.");
+                    + (3 - totalWarnings)
+                    + " warning(s) remaining before auto-submit.");
         }
 
         return response;
@@ -213,37 +300,36 @@ public class ExamService {
     // ── Submit Exam ──────────────────────────────────────
 
     @Transactional
-    public SubmitExamResponse submitExam(Long sessionId,
-            SubmitExamRequest request) {
+    public SubmitExamResponse submitExam(
+            Long sessionId, SubmitExamRequest request) {
+        return submitExam(sessionId, request, null, null);
+    }
+
+    @Transactional
+    public SubmitExamResponse submitExam(
+            Long sessionId, SubmitExamRequest request,
+            String headerUserId, String callerRole) {
 
         ExamSession session = sessionRepository
                 .findById(sessionId)
                 .orElseThrow(() -> new ResourceNotFoundException(
-                    "Session not found: " + sessionId));
+                        "Session not found: " + sessionId));
+
+        validateSessionOwner(session, headerUserId, callerRole);
 
         if (session.getStatus() == SessionStatus.SUBMITTED
-                || session.getStatus()
-                    == SessionStatus.AUTO_SUBMITTED) {
+                || session.getStatus() == SessionStatus.AUTO_SUBMITTED) {
             throw new ConflictException(
-                "Exam has already been submitted.");
+                    "Exam has already been submitted.");
         }
 
-        // Save all responses
-        if (request.getResponses() != null) {
-            List<Response> responses = request.getResponses()
-                    .stream()
-                    .map(r -> {
-                        Response resp = new Response();
-                        resp.setSessionId(sessionId);
-                        resp.setQuestionId(r.getQuestionId());
-                        resp.setSelectedOption(
-                            r.getSelectedOption());
-                        resp.setSubjectiveAnswer(
-                            r.getSubjectiveAnswer());
-                        return resp;
-                    })
-                    .collect(Collectors.toList());
-            responseRepository.saveAll(responses);
+        // Upsert any final responses passed in the submit payload
+        if (request != null && request.getResponses() != null) {
+            for (StudentResponseDto r : request.getResponses()) {
+                if (r.getQuestionId() != null) {
+                    upsertResponse(sessionId, r);
+                }
+            }
         }
 
         // Update session
@@ -252,26 +338,10 @@ public class ExamService {
         sessionRepository.save(session);
 
         logEvent(sessionId, EventType.SUBMITTED,
-            "Student submitted the exam manually.");
+                "Student submitted the exam manually.");
 
-        // Trigger scoring in Results Service asynchronously
-        // (fire and forget — we don't block on the result)
-        try {
-            Map<String, Object> scoreRequest = Map.of(
-                "sessionId", sessionId,
-                "studentId", session.getStudentId(),
-                "roundId",   session.getRoundId()
-            );
-            restTemplate.postForObject(
-                resultsUrl + "/api/v1/results/score",
-                scoreRequest, Map.class);
-        } catch (Exception e) {
-            // Log but don't fail the submission if
-            // results service is temporarily unavailable
-            System.err.println(
-                "Warning: Could not trigger scoring: "
-                    + e.getMessage());
-        }
+        markEnrollmentCompleted(session.getStudentId(), session.getRoundId());
+        triggerScoring(session);
 
         SubmitExamResponse response = new SubmitExamResponse();
         response.setMessage("Exam submitted successfully.");
@@ -285,27 +355,193 @@ public class ExamService {
     public ExamSession getSession(Long sessionId) {
         return sessionRepository.findById(sessionId)
                 .orElseThrow(() -> new ResourceNotFoundException(
-                    "Session not found: " + sessionId));
+                        "Session not found: " + sessionId));
     }
 
     // ── Get Responses for Session ────────────────────────
 
-    public List<Response> getResponsesForSession(
-            Long sessionId) {
+    public List<Response> getResponsesForSession(Long sessionId) {
         return responseRepository.findBySessionId(sessionId);
     }
 
     // ── Private Helpers ──────────────────────────────────
 
+    private Long resolveAndValidateStudentId(
+            Long bodyStudentId, String headerUserId, String callerRole) {
+        if (callerRole != null && !callerRole.isBlank()
+                && !"STUDENT".equals(callerRole)
+                && !"SUPER_ADMIN".equals(callerRole)) {
+            throw new AccessDeniedException(
+                    "Only students can access exam sessions");
+        }
+        if ("STUDENT".equals(callerRole)) {
+            if (headerUserId == null || headerUserId.isBlank()) {
+                throw new AccessDeniedException("Missing user identity header");
+            }
+            Long authStudentId = Long.parseLong(headerUserId);
+            if (bodyStudentId != null && !bodyStudentId.equals(authStudentId)) {
+                throw new AccessDeniedException(
+                        "Students cannot access another student's exam session");
+            }
+            return authStudentId;
+        }
+        if (bodyStudentId != null) {
+            return bodyStudentId;
+        }
+        if (headerUserId != null && !headerUserId.isBlank()) {
+            return Long.parseLong(headerUserId);
+        }
+        throw new BadRequestException("Student ID is required");
+    }
+
+    private void validateSessionOwner(
+            ExamSession session, String headerUserId, String callerRole) {
+        if (callerRole != null && !callerRole.isBlank()) {
+            if ("STUDENT".equals(callerRole)) {
+                if (headerUserId == null || headerUserId.isBlank()
+                        || !session.getStudentId().equals(Long.parseLong(headerUserId))) {
+                    throw new AccessDeniedException(
+                            "You are not authorized to access this exam session");
+                }
+            } else if (!"SUPER_ADMIN".equals(callerRole)) {
+                throw new AccessDeniedException(
+                        "Not authorized to access this exam session");
+            }
+        }
+    }
+
+    private Map<?, ?> fetchRoundData(Long roundId) {
+        try {
+            return restTemplate.getForObject(
+                    driveUrl + "/api/v1/rounds/" + roundId, Map.class);
+        } catch (HttpClientErrorException.NotFound ex) {
+            throw new ResourceNotFoundException("Round not found: " + roundId);
+        }
+    }
+
+    private List<Map<?, ?>> fetchRoundRawQuestions(Long roundId, Long driveId) {
+        String questionsUrl = driveUrl
+                + "/api/v1/drives/"
+                + (driveId != null ? driveId : "0")
+                + "/rounds/" + roundId
+                + "/questions";
+
+        List<?> rawQuestions = restTemplate.getForObject(
+                questionsUrl, List.class);
+
+        return rawQuestions != null
+                ? rawQuestions.stream()
+                        .map(q -> (Map<?, ?>) q)
+                        .collect(Collectors.toList())
+                : new ArrayList<>();
+    }
+
+    private List<TestCaseDto> extractVisibleTestCases(Object testCasesJsonObj) {
+        if (testCasesJsonObj == null) {
+            return Collections.emptyList();
+        }
+        String json = testCasesJsonObj.toString().trim();
+        if (json.isEmpty()) {
+            return Collections.emptyList();
+        }
+        try {
+            List<TestCaseDto> allCases = objectMapper.readValue(
+                    json, new TypeReference<List<TestCaseDto>>() {});
+            return allCases.stream()
+                    .filter(tc -> !tc.isHidden())
+                    .collect(Collectors.toList());
+        } catch (Exception e) {
+            System.err.println("Warning: Could not parse testCasesJson: " + e.getMessage());
+            return Collections.emptyList();
+        }
+    }
+
+    private List<QuestionDto> fetchAndShuffleQuestions(
+            Long studentId, Long roundId, Long driveId) {
+        List<Map<?, ?>> questions = fetchRoundRawQuestions(roundId, driveId);
+
+        // Shuffle deterministically using Fisher-Yates seeded with studentId
+        List<Map<?, ?>> shuffled = new ArrayList<>(questions);
+        Random rng = new Random(studentId);
+        for (int i = shuffled.size() - 1; i > 0; i--) {
+            int j = rng.nextInt(i + 1);
+            Map<?, ?> temp = shuffled.get(i);
+            shuffled.set(i, shuffled.get(j));
+            shuffled.set(j, temp);
+        }
+
+        // Map to DTO — strip correctOption and hidden test cases
+        return shuffled.stream()
+                .map(q -> {
+                    QuestionDto dto = new QuestionDto();
+                    if (q.get("id") != null) {
+                        dto.setId(Long.valueOf(q.get("id").toString()));
+                    }
+                    dto.setQuestionText((String) q.get("questionText"));
+                    dto.setQuestionType(q.get("questionType") != null
+                            ? q.get("questionType").toString()
+                            : null);
+                    dto.setOptionA((String) q.get("optionA"));
+                    dto.setOptionB((String) q.get("optionB"));
+                    dto.setOptionC((String) q.get("optionC"));
+                    dto.setOptionD((String) q.get("optionD"));
+                    if (q.get("marks") != null) {
+                        dto.setMarks(Double.valueOf(q.get("marks").toString()));
+                    }
+                    dto.setTags((String) q.get("tags"));
+                    dto.setStarterCode(q.get("starterCode") != null
+                            ? q.get("starterCode").toString()
+                            : null);
+                    dto.setSampleTestCases(extractVisibleTestCases(q.get("testCasesJson")));
+                    // correctOption and hidden test cases intentionally excluded
+                    return dto;
+                })
+                .collect(Collectors.toList());
+    }
+
+    private StudentResponseDto upsertResponse(
+            Long sessionId, StudentResponseDto dto) {
+        boolean hasMcq = dto.getSelectedOption() != null
+                && !dto.getSelectedOption().isBlank();
+        boolean hasSubj = dto.getSubjectiveAnswer() != null
+                && !dto.getSubjectiveAnswer().isBlank();
+
+        Optional<Response> existingOpt = responseRepository
+                .findBySessionIdAndQuestionId(sessionId, dto.getQuestionId());
+
+        if (!hasMcq && !hasSubj) {
+            existingOpt.ifPresent(responseRepository::delete);
+            return null;
+        }
+
+        Response resp = existingOpt.orElseGet(Response::new);
+        resp.setSessionId(sessionId);
+        resp.setQuestionId(dto.getQuestionId());
+        resp.setSelectedOption(hasMcq ? dto.getSelectedOption().trim() : null);
+        resp.setSubjectiveAnswer(hasSubj ? dto.getSubjectiveAnswer() : null);
+        resp.setCodeLanguage(dto.getCodeLanguage());
+        resp.setAnsweredAt(LocalDateTime.now());
+        return mapResponseToDto(responseRepository.save(resp));
+    }
+
+    private StudentResponseDto mapResponseToDto(Response r) {
+        StudentResponseDto dto = new StudentResponseDto();
+        dto.setQuestionId(r.getQuestionId());
+        dto.setSelectedOption(r.getSelectedOption());
+        dto.setSubjectiveAnswer(r.getSubjectiveAnswer());
+        dto.setCodeLanguage(r.getCodeLanguage());
+        return dto;
+    }
+
     private ExamSession findActiveSession(Long sessionId) {
         ExamSession session = sessionRepository
                 .findById(sessionId)
                 .orElseThrow(() -> new ResourceNotFoundException(
-                    "Session not found: " + sessionId));
+                        "Session not found: " + sessionId));
         if (session.getStatus() != SessionStatus.IN_PROGRESS) {
             throw new BadRequestException(
-                "Session is no longer active. Status: "
-                    + session.getStatus());
+                    "Session is no longer active. Status: "
+                            + session.getStatus());
         }
         return session;
     }
@@ -315,27 +551,61 @@ public class ExamService {
         session.setSubmittedAt(LocalDateTime.now());
         sessionRepository.save(session);
         logEvent(session.getId(), EventType.AUTO_SUBMITTED,
-            "Auto-submitted due to warning limit reached.");
+                "Auto-submitted due to warning limit reached.");
 
-        // Trigger scoring
+        markEnrollmentCompleted(session.getStudentId(), session.getRoundId());
+        triggerScoring(session);
+    }
+
+    private void triggerScoring(ExamSession session) {
         try {
             Map<String, Object> scoreRequest = Map.of(
-                "sessionId", session.getId(),
-                "studentId", session.getStudentId(),
-                "roundId",   session.getRoundId()
-            );
+                    "sessionId", session.getId(),
+                    "studentId", session.getStudentId(),
+                    "roundId", session.getRoundId());
             restTemplate.postForObject(
-                resultsUrl + "/api/v1/results/score",
-                scoreRequest, Map.class);
+                    resultsUrl + "/api/v1/results/score",
+                    scoreRequest, Map.class);
         } catch (Exception e) {
             System.err.println(
-                "Warning: Could not trigger scoring "
-                    + "after auto-submit: " + e.getMessage());
+                    "Warning: Could not trigger scoring: " + e.getMessage());
         }
     }
 
-    private void logEvent(Long sessionId,
-            EventType eventType, String metadata) {
+    private void markEnrollmentCompleted(Long studentId, Long roundId) {
+        try {
+            List<?> enrollments = restTemplate.getForObject(
+                    enrollmentUrl + "/api/v1/enrollment/student/" + studentId,
+                    List.class);
+            if (enrollments == null) {
+                return;
+            }
+            for (Object item : enrollments) {
+                Map<?, ?> enrollment = (Map<?, ?>) item;
+                if (enrollment.get("roundId") != null
+                        && ((Number) enrollment.get("roundId")).longValue() == roundId
+                        && enrollment.get("id") != null) {
+                    Long enrollmentId = ((Number) enrollment.get("id")).longValue();
+                    HttpHeaders headers = new HttpHeaders();
+                    headers.setContentType(MediaType.APPLICATION_JSON);
+                    HttpEntity<Map<String, String>> entity = new HttpEntity<>(
+                            Map.of("status", "COMPLETED"), headers);
+                    restTemplate.exchange(
+                            enrollmentUrl + "/api/v1/enrollment/" + enrollmentId + "/status",
+                            HttpMethod.PUT,
+                            entity,
+                            Map.class);
+                    break;
+                }
+            }
+        } catch (Exception e) {
+            System.err.println(
+                    "Warning: Could not update enrollment status: " + e.getMessage());
+        }
+    }
+
+    private void logEvent(
+            Long sessionId, EventType eventType, String metadata) {
         AttemptLog log = new AttemptLog();
         log.setSessionId(sessionId);
         log.setEventType(eventType);

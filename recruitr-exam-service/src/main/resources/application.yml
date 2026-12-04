@@ -4,6 +4,11 @@ server:
 spring:
   application:
     name: exam-service
+  config:
+    import:
+      - optional:file:.env[.properties]
+      - optional:file:recruitr-exam-service/.env[.properties]
+      - optional:file:../.env[.properties]
   datasource:
     url: jdbc:mysql://localhost:3310/recruitr_exam_db?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
     username: root
@@ -22,3 +27,7 @@ services:
   enrollment-url: http://localhost:8083
   drive-url: http://localhost:8082
   results-url: http://localhost:8085
+
+onlinecompiler:
+  api-url: https://api.onlinecompiler.io/api/judge0/submissions?base64_encoded=false&wait=true
+  api-key: ${ONLINECOMPILER_API_KEY:}

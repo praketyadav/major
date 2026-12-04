@@ -1,6 +1,7 @@
 package com.recruitr.exam.dto;
 
 import lombok.Data;
+import java.util.List;
 
 @Data
 public class QuestionDto {
@@ -13,5 +14,7 @@ public class QuestionDto {
     private String optionD;
     private Double marks;
     private String tags;
-    // NO correctOption field here — intentional
+    private String starterCode;
+    private List<TestCaseDto> sampleTestCases;
+    // NO correctOption or hidden test cases here — intentional
 }
