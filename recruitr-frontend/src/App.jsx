@@ -7,7 +7,7 @@ import SuperAdminDashboard from './pages/superadmin/SuperAdminDashboard';
 import CompanyDashboard from './pages/companyadmin/CompanyDashboard';
 import CollegeDashboard from './pages/collegeadmin/CollegeDashboard';
 import StudentDashboard from './pages/student/StudentDashboard';
-import ExamPage from './pages/student/ExamPage';
+import ExamEngine from './pages/student/ExamEngine';
 
 function App() {
   return (
@@ -56,7 +56,7 @@ function App() {
             path="/student/exam/:roundId"
             element={
               <PrivateRoute allowedRole="STUDENT">
-                <ExamPage />
+                <ExamEngine />
               </PrivateRoute>
             }
           />
