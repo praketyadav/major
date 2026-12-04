@@ -98,8 +98,10 @@ public class EnrollmentController {
                     driveId, role));
     }
 
-    // Update enrollment status (called by Results Service)
-    @PatchMapping("/enrollment/{enrollmentId}/status")
+    // Update enrollment status (called by Results Service / Exam Service)
+    @RequestMapping(
+        value = "/enrollment/{enrollmentId}/status",
+        method = {RequestMethod.PATCH, RequestMethod.PUT})
     public ResponseEntity<EnrollmentResponse> updateStatus(
             @PathVariable Long enrollmentId,
             @Valid @RequestBody UpdateStatusRequest request) {
@@ -112,10 +114,22 @@ public class EnrollmentController {
     @GetMapping("/enrollment/student/{studentId}")
     public ResponseEntity<List<EnrollmentResponse>>
             getStudentEnrollments(
-            @PathVariable Long studentId) {
+            @PathVariable Long studentId,
+            @RequestHeader(value = "X-User-Id", required = false) String callerUserId,
+            @RequestHeader(value = "X-User-Role", required = false) String callerRole) {
         return ResponseEntity.ok(
                 enrollmentService.getEnrollmentsForStudent(
-                    studentId));
+                    studentId, callerUserId, callerRole));
+    }
+
+    // Get enrollments for logged-in student
+    @GetMapping("/enrollment/my")
+    public ResponseEntity<List<EnrollmentResponse>> getMyEnrollments(
+            @RequestHeader("X-User-Id") String callerUserId,
+            @RequestHeader("X-User-Role") String callerRole) {
+        return ResponseEntity.ok(
+                enrollmentService.getEnrollmentsForStudent(
+                    Long.parseLong(callerUserId), callerUserId, callerRole));
     }
 
     // Get drives assigned to a college (COLLEGE_ADMIN)

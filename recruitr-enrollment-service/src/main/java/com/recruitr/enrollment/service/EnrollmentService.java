@@ -266,6 +266,23 @@ public class EnrollmentService {
 
     public List<EnrollmentResponse> getEnrollmentsForStudent(
             Long studentId) {
+        return getEnrollmentsForStudent(studentId, null, null);
+    }
+
+    public List<EnrollmentResponse> getEnrollmentsForStudent(
+            Long studentId, String callerUserId, String callerRole) {
+        if (callerRole != null && !callerRole.isBlank()) {
+            if ("STUDENT".equals(callerRole)) {
+                if (callerUserId == null || !studentId.toString().equals(callerUserId)) {
+                    throw new AccessDeniedException(
+                        "Students can only view their own enrollments");
+                }
+            } else if (!"COLLEGE_ADMIN".equals(callerRole)
+                    && !"SUPER_ADMIN".equals(callerRole)) {
+                throw new AccessDeniedException(
+                    "Not authorized to view student enrollments");
+            }
+        }
         return studentEnrollmentRepository
                 .findByStudentId(studentId)
                 .stream()
