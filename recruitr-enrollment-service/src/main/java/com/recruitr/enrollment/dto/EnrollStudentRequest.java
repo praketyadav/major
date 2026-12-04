@@ -8,7 +8,7 @@ public class EnrollStudentRequest {
     @NotNull(message = "Student ID is required")
     private Long studentId;
 
-    @NotNull(message = "Drive ID is required")
+    // Optional in body when supplied via /drive/{driveId}/students path variable
     private Long driveId;
 
     @NotNull(message = "Round ID is required")
