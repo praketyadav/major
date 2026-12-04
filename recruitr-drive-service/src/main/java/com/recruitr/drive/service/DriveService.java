@@ -8,12 +8,17 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
 public class DriveService {
+
+    private static final Set<String> READ_ROLES = Set.of(
+            "SUPER_ADMIN", "COMPANY_ADMIN", "COLLEGE_ADMIN", "STUDENT");
 
     private final DriveRepository driveRepository;
     private final RoundRepository roundRepository;
@@ -36,17 +41,25 @@ public class DriveService {
 
     public List<DriveResponse> getDrivesForCompany(
             Long companyId, String callerRole) {
-        if (!"COMPANY_ADMIN".equals(callerRole)) {
-            throw new AccessDeniedException(
-                "Only Company Admin can list their drives");
+        validateReadRole(callerRole);
+        if ("COMPANY_ADMIN".equals(callerRole)) {
+            return driveRepository.findByCompanyId(companyId)
+                    .stream()
+                    .map(this::mapDriveToResponse)
+                    .collect(Collectors.toList());
         }
-        return driveRepository.findByCompanyId(companyId)
+        return driveRepository.findAll()
                 .stream()
                 .map(this::mapDriveToResponse)
                 .collect(Collectors.toList());
     }
 
     public DriveResponse getDriveById(Long driveId) {
+        return getDriveById(driveId, null);
+    }
+
+    public DriveResponse getDriveById(Long driveId, String callerRole) {
+        validateReadRole(callerRole);
         return mapDriveToResponse(findDrive(driveId));
     }
 
@@ -120,6 +133,11 @@ public class DriveService {
     }
 
     public List<RoundResponse> getRoundsForDrive(Long driveId) {
+        return getRoundsForDrive(driveId, null);
+    }
+
+    public List<RoundResponse> getRoundsForDrive(Long driveId, String callerRole) {
+        validateReadRole(callerRole);
         return roundRepository
                 .findByDriveIdOrderByRoundNumberAsc(driveId)
                 .stream()
@@ -158,12 +176,28 @@ public class DriveService {
                 .orElseThrow(() -> new ResourceNotFoundException(
                     "Round not found with id: " + roundId));
 
-        // Clear existing assignments for this round
-        roundQuestionRepository.deleteByRoundId(roundId);
+        Set<Long> targetIds = request.getQuestionIds() != null
+                ? new LinkedHashSet<>(request.getQuestionIds())
+                : new LinkedHashSet<>();
 
-        // Assign new questions
-        List<RoundQuestion> assignments = request.getQuestionIds()
-                .stream()
+        // Fetch existing mappings and remove only those no longer selected
+        List<RoundQuestion> existing = roundQuestionRepository.findByRoundId(roundId);
+        List<RoundQuestion> toRemove = existing.stream()
+                .filter(rq -> !targetIds.contains(rq.getQuestionId()))
+                .collect(Collectors.toList());
+        if (!toRemove.isEmpty()) {
+            roundQuestionRepository.deleteAll(toRemove);
+            roundQuestionRepository.flush();
+        }
+
+        // Insert only newly added question IDs
+        Set<Long> existingQuestionIds = existing.stream()
+                .map(RoundQuestion::getQuestionId)
+                .filter(targetIds::contains)
+                .collect(Collectors.toSet());
+
+        List<RoundQuestion> toInsert = targetIds.stream()
+                .filter(qId -> !existingQuestionIds.contains(qId))
                 .map(qId -> {
                     RoundQuestion rq = new RoundQuestion();
                     rq.setRoundId(roundId);
@@ -172,9 +206,11 @@ public class DriveService {
                 })
                 .collect(Collectors.toList());
 
-        roundQuestionRepository.saveAll(assignments);
+        if (!toInsert.isEmpty()) {
+            roundQuestionRepository.saveAll(toInsert);
+        }
 
-        return request.getQuestionIds().stream()
+        return targetIds.stream()
                 .map(qId -> questionRepository.findById(qId)
                     .map(this::mapQuestionToResponse)
                     .orElseThrow(() ->
@@ -203,10 +239,23 @@ public class DriveService {
     }
 
     public RoundResponse getRoundById(Long roundId) {
+        return getRoundById(roundId, null);
+    }
+
+    public RoundResponse getRoundById(Long roundId, String callerRole) {
+        validateReadRole(callerRole);
         Round round = roundRepository.findById(roundId)
                 .orElseThrow(() -> new ResourceNotFoundException(
                     "Round not found with id: " + roundId));
         return mapRoundToResponse(round);
+    }
+
+    private void validateReadRole(String callerRole) {
+        if (callerRole != null && !callerRole.isBlank()
+                && !READ_ROLES.contains(callerRole)) {
+            throw new AccessDeniedException(
+                "Role " + callerRole + " is not authorized to read drives");
+        }
     }
 
     private Drive findDrive(Long driveId) {
@@ -261,6 +310,8 @@ public class DriveService {
         r.setCorrectOption(question.getCorrectOption());
         r.setMarks(question.getMarks());
         r.setTags(question.getTags());
+        r.setTestCasesJson(question.getTestCasesJson());
+        r.setStarterCode(question.getStarterCode());
         return r;
     }
 }

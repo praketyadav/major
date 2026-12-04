@@ -44,8 +44,9 @@ public class DriveController {
 
     @GetMapping("/drives/{id}")
     public ResponseEntity<DriveResponse> getDriveById(
-            @PathVariable Long id) {
-        return ResponseEntity.ok(driveService.getDriveById(id));
+            @PathVariable Long id,
+            @RequestHeader(value = "X-User-Role", required = false) String role) {
+        return ResponseEntity.ok(driveService.getDriveById(id, role));
     }
 
     @PatchMapping("/drives/{id}/publish")
@@ -90,9 +91,10 @@ public class DriveController {
 
     @GetMapping("/drives/{driveId}/rounds")
     public ResponseEntity<List<RoundResponse>> getRounds(
-            @PathVariable Long driveId) {
+            @PathVariable Long driveId,
+            @RequestHeader(value = "X-User-Role", required = false) String role) {
         return ResponseEntity.ok(
-                driveService.getRoundsForDrive(driveId));
+                driveService.getRoundsForDrive(driveId, role));
     }
 
     @PatchMapping("/drives/{driveId}/rounds/{roundId}/activate")
@@ -141,8 +143,17 @@ public class DriveController {
     @GetMapping("/drives/{driveId}/rounds/{roundId}")
     public ResponseEntity<RoundResponse> getRoundById(
             @PathVariable Long driveId,
-            @PathVariable Long roundId) {
+            @PathVariable Long roundId,
+            @RequestHeader(value = "X-User-Role", required = false) String role) {
         return ResponseEntity.ok(
-                driveService.getRoundById(roundId));
+                driveService.getRoundById(roundId, role));
+    }
+
+    @GetMapping("/rounds/{roundId}")
+    public ResponseEntity<RoundResponse> getRoundDirectById(
+            @PathVariable Long roundId,
+            @RequestHeader(value = "X-User-Role", required = false) String role) {
+        return ResponseEntity.ok(
+                driveService.getRoundById(roundId, role));
     }
 }
