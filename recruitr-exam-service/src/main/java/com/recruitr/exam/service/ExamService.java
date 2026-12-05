@@ -224,11 +224,25 @@ public class ExamService {
         List<TestCaseDto> visibleCases = extractVisibleTestCases(
                 targetQuestion.get("testCasesJson"));
 
-        return codeExecutionService.runAgainstTestCases(
+        RunCodeResponse runResult = codeExecutionService.runAgainstTestCases(
                 request.getLanguage(),
                 request.getSourceCode(),
                 visibleCases,
                 request.getCustomInput());
+
+        // Persist test-case execution outcome when running against sample test cases (not custom input)
+        if (request.getCustomInput() == null) {
+            responseRepository.findBySessionIdAndQuestionId(sessionId, request.getQuestionId())
+                    .ifPresent(resp -> {
+                        boolean passedAll = "ALL_PASSED".equals(runResult.getOverallStatus());
+                        resp.setPassedAllTestCases(passedAll);
+                        resp.setPassedTestCases(runResult.getPassedCount());
+                        resp.setTotalTestCases(runResult.getTotalCount());
+                        responseRepository.save(resp);
+                    });
+        }
+
+        return runResult;
     }
 
     // ── Process Warning ──────────────────────────────────
@@ -331,6 +345,9 @@ public class ExamService {
                 }
             }
         }
+
+        // Evaluate any pending CODING responses before scoring
+        evaluatePendingCodingResponses(session);
 
         // Update session
         session.setStatus(SessionStatus.SUBMITTED);
@@ -436,7 +453,7 @@ public class ExamService {
                 : new ArrayList<>();
     }
 
-    private List<TestCaseDto> extractVisibleTestCases(Object testCasesJsonObj) {
+    private List<TestCaseDto> extractAllTestCases(Object testCasesJsonObj) {
         if (testCasesJsonObj == null) {
             return Collections.emptyList();
         }
@@ -445,15 +462,18 @@ public class ExamService {
             return Collections.emptyList();
         }
         try {
-            List<TestCaseDto> allCases = objectMapper.readValue(
+            return objectMapper.readValue(
                     json, new TypeReference<List<TestCaseDto>>() {});
-            return allCases.stream()
-                    .filter(tc -> !tc.isHidden())
-                    .collect(Collectors.toList());
         } catch (Exception e) {
             System.err.println("Warning: Could not parse testCasesJson: " + e.getMessage());
             return Collections.emptyList();
         }
+    }
+
+    private List<TestCaseDto> extractVisibleTestCases(Object testCasesJsonObj) {
+        return extractAllTestCases(testCasesJsonObj).stream()
+                .filter(tc -> !tc.isHidden())
+                .collect(Collectors.toList());
     }
 
     private List<QuestionDto> fetchAndShuffleQuestions(
@@ -514,12 +534,23 @@ public class ExamService {
             return null;
         }
 
+        boolean isNew = existingOpt.isEmpty();
         Response resp = existingOpt.orElseGet(Response::new);
+        String newSubj = hasSubj ? dto.getSubjectiveAnswer() : null;
+        boolean codeChanged = isNew
+                || !Objects.equals(resp.getSubjectiveAnswer(), newSubj)
+                || (dto.getCodeLanguage() != null && !Objects.equals(resp.getCodeLanguage(), dto.getCodeLanguage()));
+
         resp.setSessionId(sessionId);
         resp.setQuestionId(dto.getQuestionId());
         resp.setSelectedOption(hasMcq ? dto.getSelectedOption().trim() : null);
-        resp.setSubjectiveAnswer(hasSubj ? dto.getSubjectiveAnswer() : null);
+        resp.setSubjectiveAnswer(newSubj);
         resp.setCodeLanguage(dto.getCodeLanguage());
+        if (codeChanged) {
+            resp.setPassedAllTestCases(null);
+            resp.setPassedTestCases(null);
+            resp.setTotalTestCases(null);
+        }
         resp.setAnsweredAt(LocalDateTime.now());
         return mapResponseToDto(responseRepository.save(resp));
     }
@@ -530,6 +561,9 @@ public class ExamService {
         dto.setSelectedOption(r.getSelectedOption());
         dto.setSubjectiveAnswer(r.getSubjectiveAnswer());
         dto.setCodeLanguage(r.getCodeLanguage());
+        dto.setPassedAllTestCases(r.getPassedAllTestCases());
+        dto.setPassedTestCases(r.getPassedTestCases());
+        dto.setTotalTestCases(r.getTotalTestCases());
         return dto;
     }
 
@@ -547,6 +581,8 @@ public class ExamService {
     }
 
     private void autoSubmit(ExamSession session) {
+        evaluatePendingCodingResponses(session);
+
         session.setStatus(SessionStatus.AUTO_SUBMITTED);
         session.setSubmittedAt(LocalDateTime.now());
         sessionRepository.save(session);
@@ -555,6 +591,71 @@ public class ExamService {
 
         markEnrollmentCompleted(session.getStudentId(), session.getRoundId());
         triggerScoring(session);
+    }
+
+    private void evaluatePendingCodingResponses(ExamSession session) {
+        try {
+            Map<?, ?> roundData = fetchRoundData(session.getRoundId());
+            Long driveId = roundData != null && roundData.get("driveId") != null
+                    ? ((Number) roundData.get("driveId")).longValue()
+                    : null;
+            List<Map<?, ?>> questions = fetchRoundRawQuestions(session.getRoundId(), driveId);
+
+            Map<Long, Map<?, ?>> codingQuestions = new HashMap<>();
+            for (Map<?, ?> q : questions) {
+                if (q.get("id") == null) continue;
+                String qType = q.get("questionType") != null ? q.get("questionType").toString() : "";
+                if ("CODING".equalsIgnoreCase(qType)) {
+                    codingQuestions.put(Long.valueOf(q.get("id").toString()), q);
+                }
+            }
+            if (codingQuestions.isEmpty()) {
+                return;
+            }
+
+            List<Response> sessionResponses = responseRepository.findBySessionId(session.getId());
+            for (Response resp : sessionResponses) {
+                Map<?, ?> q = codingQuestions.get(resp.getQuestionId());
+                if (q == null) continue;
+                String code = resp.getSubjectiveAnswer();
+                if (code == null || code.isBlank()) continue;
+
+                List<TestCaseDto> allCases = extractAllTestCases(q.get("testCasesJson"));
+                boolean needsEval = resp.getPassedAllTestCases() == null
+                        || (!allCases.isEmpty()
+                            && (resp.getTotalTestCases() == null || resp.getTotalTestCases() < allCases.size()));
+                if (!needsEval) continue;
+
+                if (allCases.isEmpty()) {
+                    resp.setPassedAllTestCases(false);
+                    resp.setPassedTestCases(0);
+                    resp.setTotalTestCases(0);
+                    responseRepository.save(resp);
+                    continue;
+                }
+
+                String lang = resp.getCodeLanguage() != null && !resp.getCodeLanguage().isBlank()
+                        ? resp.getCodeLanguage()
+                        : "python";
+                try {
+                    RunCodeResponse execResult = codeExecutionService.runAgainstTestCases(
+                            lang, code, allCases, null);
+                    resp.setPassedAllTestCases("ALL_PASSED".equals(execResult.getOverallStatus()));
+                    resp.setPassedTestCases(execResult.getPassedCount());
+                    resp.setTotalTestCases(execResult.getTotalCount());
+                } catch (Exception ex) {
+                    System.err.println(
+                            "Warning: Coding evaluation failed for question " + resp.getQuestionId()
+                                    + ": " + ex.getMessage());
+                    resp.setPassedAllTestCases(false);
+                    resp.setPassedTestCases(0);
+                    resp.setTotalTestCases(allCases.size());
+                }
+                responseRepository.save(resp);
+            }
+        } catch (Exception e) {
+            System.err.println("Warning: Could not evaluate pending coding responses: " + e.getMessage());
+        }
     }
 
     private void triggerScoring(ExamSession session) {

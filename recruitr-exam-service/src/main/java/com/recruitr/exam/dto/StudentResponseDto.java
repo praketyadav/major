@@ -8,4 +8,7 @@ public class StudentResponseDto {
     private String selectedOption;
     private String subjectiveAnswer;
     private String codeLanguage;
+    private Boolean passedAllTestCases;
+    private Integer passedTestCases;
+    private Integer totalTestCases;
 }

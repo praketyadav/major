@@ -31,6 +31,15 @@ public class Response {
     @Column(name = "code_language")
     private String codeLanguage;
 
+    @Column(name = "passed_all_test_cases")
+    private Boolean passedAllTestCases;
+
+    @Column(name = "passed_test_cases")
+    private Integer passedTestCases;
+
+    @Column(name = "total_test_cases")
+    private Integer totalTestCases;
+
     @Column(name = "answered_at")
     private LocalDateTime answeredAt;
 
