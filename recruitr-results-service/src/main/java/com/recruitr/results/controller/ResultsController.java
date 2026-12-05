@@ -108,6 +108,25 @@ public class ResultsController {
                     resultId, callerUserId, role));
     }
 
+    // College placement analytics (COLLEGE_ADMIN / SUPER_ADMIN)
+    @GetMapping("/results/analytics/college")
+    public ResponseEntity<CollegeAnalyticsResponse> getCollegeAnalytics(
+            @RequestParam(required = false) Long driveId,
+            @RequestHeader(value = "X-User-Id", required = false) String callerUserId,
+            @RequestHeader("X-User-Role") String role) {
+        return ResponseEntity.ok(
+                resultsService.getCollegeAnalytics(
+                    driveId, callerUserId, role));
+    }
+
+    // Platform-wide analytics (SUPER_ADMIN only)
+    @GetMapping("/results/analytics/platform")
+    public ResponseEntity<PlatformAnalyticsResponse> getPlatformAnalytics(
+            @RequestHeader("X-User-Role") String role) {
+        return ResponseEntity.ok(
+                resultsService.getPlatformAnalytics(role));
+    }
+
     // Get all notifications for logged-in user
     @GetMapping("/notifications")
     public ResponseEntity<List<NotificationResponse>> getMyNotifications(

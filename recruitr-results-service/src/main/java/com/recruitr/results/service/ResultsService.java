@@ -29,6 +29,9 @@ public class ResultsService {
     private final NotificationRepository notificationRepository;
     private final RestTemplate restTemplate;
 
+    @Value("${services.auth-url}")
+    private String authUrl;
+
     @Value("${services.exam-url}")
     private String examUrl;
 
@@ -887,5 +890,514 @@ public class ResultsService {
         resp.setRead(n.isRead());
         resp.setCreatedAt(n.getCreatedAt());
         return resp;
+    }
+
+    // ── Phase 4: College & Platform Analytics ────────────
+
+    public CollegeAnalyticsResponse getCollegeAnalytics(
+            Long driveIdFilter, String callerUserId, String callerRole) {
+        if (!"COLLEGE_ADMIN".equals(callerRole) && !"SUPER_ADMIN".equals(callerRole)) {
+            throw new AccessDeniedException("Access denied.");
+        }
+
+        boolean isCollegeAdmin = "COLLEGE_ADMIN".equals(callerRole);
+        String effectiveUserId = callerUserId != null && !callerUserId.isBlank() ? callerUserId : "0";
+        List<Map<?, ?>> allDrives = fetchAllDrivesSafe(effectiveUserId, callerRole);
+        Map<Long, Map<?, ?>> driveMap = new LinkedHashMap<>();
+        for (Map<?, ?> d : allDrives) {
+            Long id = parseLongObj(d.get("id"));
+            if (id != null) {
+                driveMap.put(id, d);
+            }
+        }
+
+        long totalStudents;
+        Set<Long> collegeStudentIds = new LinkedHashSet<>();
+        List<Map<?, ?>> collegeDrives;
+
+        if (isCollegeAdmin) {
+            Set<Long> collegeScopeIds = resolveCollegeScopeIds(callerUserId);
+            for (Long cid : collegeScopeIds) {
+                collegeStudentIds.addAll(fetchCollegeStudentIdsSafe(cid, callerRole));
+            }
+            totalStudents = collegeStudentIds.size();
+
+            Set<Long> assignedDriveIds = new LinkedHashSet<>();
+            for (Long cid : collegeScopeIds) {
+                assignedDriveIds.addAll(fetchCollegeAssignedDriveIdsSafe(cid, callerRole));
+            }
+
+            collegeDrives = new ArrayList<>();
+            for (Long dId : assignedDriveIds) {
+                Map<?, ?> d = driveMap.get(dId);
+                if (d == null) {
+                    d = fetchDriveDataSafe(dId);
+                }
+                if (d != null) {
+                    collegeDrives.add(d);
+                } else {
+                    Map<String, Object> fallbackDrive = new HashMap<>();
+                    fallbackDrive.put("id", dId);
+                    fallbackDrive.put("title", "Drive #" + dId);
+                    collegeDrives.add(fallbackDrive);
+                }
+            }
+        } else {
+            Map<String, Object> userStats = fetchUserAnalyticsSafe();
+            totalStudents = parseLongValue(userStats.get("totalStudents"));
+            collegeDrives = new ArrayList<>(allDrives);
+        }
+
+        List<Map<?, ?>> targetDrives;
+        if (driveIdFilter != null) {
+            targetDrives = collegeDrives.stream()
+                    .filter(d -> Objects.equals(parseLongObj(d.get("id")), driveIdFilter))
+                    .collect(Collectors.toList());
+        } else {
+            targetDrives = collegeDrives;
+        }
+
+        Set<Long> targetDriveIds = new LinkedHashSet<>();
+        Map<Long, String> driveTitleById = new HashMap<>();
+        Map<Long, Map<?, ?>> roundMetaById = new LinkedHashMap<>();
+        Map<Long, Long> roundToDriveId = new HashMap<>();
+        Map<Long, Long> enrolledCountByRoundId = new HashMap<>();
+        List<Map<?, ?>> allTargetRounds = new ArrayList<>();
+
+        for (Map<?, ?> d : targetDrives) {
+            Long dId = parseLongObj(d.get("id"));
+            if (dId == null) continue;
+            targetDriveIds.add(dId);
+            String dTitle = d.get("title") != null ? d.get("title").toString() : ("Drive #" + dId);
+            driveTitleById.put(dId, dTitle);
+
+            List<Map<?, ?>> rounds = fetchDriveRoundsSafe(dId, callerRole);
+            for (Map<?, ?> round : rounds) {
+                Long rId = parseLongObj(round.get("id"));
+                if (rId != null) {
+                    roundMetaById.put(rId, round);
+                    roundToDriveId.put(rId, dId);
+                    allTargetRounds.add(round);
+                }
+            }
+
+            List<Map<?, ?>> enrollments = fetchDriveEnrollmentsSafe(dId, callerRole);
+            for (Map<?, ?> enr : enrollments) {
+                Long rId = parseLongObj(enr.get("roundId"));
+                Long sId = parseLongObj(enr.get("studentId"));
+                if (rId == null) continue;
+                if (isCollegeAdmin && !collegeStudentIds.contains(sId)) {
+                    continue;
+                }
+                enrolledCountByRoundId.merge(rId, 1L, Long::sum);
+            }
+        }
+
+        List<Result> allResults = resultRepository.findAll();
+        List<Result> scopedResults = allResults.stream()
+                .filter(r -> !isCollegeAdmin || collegeStudentIds.contains(r.getStudentId()))
+                .filter(r -> {
+                    Long resolvedDriveId = r.getDriveId() != null
+                            ? r.getDriveId()
+                            : roundToDriveId.get(r.getRoundId());
+                    if (driveIdFilter != null) {
+                        return Objects.equals(resolvedDriveId, driveIdFilter)
+                                || roundMetaById.containsKey(r.getRoundId());
+                    }
+                    return (resolvedDriveId != null && targetDriveIds.contains(resolvedDriveId))
+                            || roundMetaById.containsKey(r.getRoundId());
+                })
+                .collect(Collectors.toList());
+
+        long totalSubmissions = scopedResults.size();
+        long totalAdvanced = scopedResults.stream()
+                .filter(r -> r.getStatus() == ResultStatus.ADVANCED)
+                .count();
+        long totalEliminated = scopedResults.stream()
+                .filter(r -> r.getStatus() == ResultStatus.ELIMINATED)
+                .count();
+        double qualificationRate = totalSubmissions > 0
+                ? round2((double) totalAdvanced * 100.0 / totalSubmissions)
+                : 0.0;
+
+        CollegeAnalyticsResponse.Summary summary = new CollegeAnalyticsResponse.Summary();
+        summary.setTotalStudents(totalStudents);
+        summary.setTotalDrives(collegeDrives.size());
+        summary.setTotalSubmissions(totalSubmissions);
+        summary.setTotalAdvanced(totalAdvanced);
+        summary.setTotalEliminated(totalEliminated);
+        summary.setQualificationRate(qualificationRate);
+
+        Map<Long, List<Result>> resultsByRound = scopedResults.stream()
+                .filter(r -> r.getRoundId() != null)
+                .collect(Collectors.groupingBy(Result::getRoundId));
+
+        allTargetRounds.sort(Comparator
+                .comparing((Map<?, ?> r) -> Optional.ofNullable(parseLongObj(r.get("driveId"))).orElse(0L))
+                .thenComparing(r -> Optional.ofNullable(parseInteger(r.get("roundNumber"))).orElse(0)));
+
+        List<CollegeAnalyticsResponse.RoundFunnelItem> roundFunnel = new ArrayList<>();
+        for (Map<?, ?> round : allTargetRounds) {
+            Long rId = parseLongObj(round.get("id"));
+            Long dId = parseLongObj(round.get("driveId"));
+            if (rId == null) continue;
+
+            List<Result> roundResults = resultsByRound.getOrDefault(rId, Collections.emptyList());
+            long submitted = roundResults.size();
+            long advanced = roundResults.stream()
+                    .filter(r -> r.getStatus() == ResultStatus.ADVANCED)
+                    .count();
+            double avgScore = submitted > 0
+                    ? round2(roundResults.stream()
+                            .mapToDouble(r -> r.getTotalScore() != null ? r.getTotalScore() : 0.0)
+                            .average()
+                            .orElse(0.0))
+                    : 0.0;
+            double passRate = submitted > 0 ? round2((double) advanced * 100.0 / submitted) : 0.0;
+
+            CollegeAnalyticsResponse.RoundFunnelItem item = new CollegeAnalyticsResponse.RoundFunnelItem();
+            item.setDriveId(dId);
+            item.setDriveTitle(driveTitleById.getOrDefault(dId, "Drive #" + dId));
+            item.setRoundId(rId);
+            item.setRoundNumber(parseInteger(round.get("roundNumber")));
+            item.setRoundTitle(round.get("title") != null ? round.get("title").toString() : ("Round #" + rId));
+            item.setCutoffScore(round.get("cutoffScore") instanceof Number n ? n.doubleValue() : null);
+            item.setEnrolledCount(enrolledCountByRoundId.getOrDefault(rId, 0L));
+            item.setSubmittedCount(submitted);
+            item.setAdvancedCount(advanced);
+            item.setAvgScore(avgScore);
+            item.setPassRate(passRate);
+            roundFunnel.add(item);
+        }
+
+        List<CollegeAnalyticsResponse.ShortlistedStudentItem> shortlisted = scopedResults.stream()
+                .filter(r -> r.getStatus() == ResultStatus.ADVANCED)
+                .sorted(Comparator.comparing(
+                        (Result r) -> r.getTotalScore() != null ? r.getTotalScore() : 0.0).reversed())
+                .map(r -> {
+                    Long resolvedDriveId = r.getDriveId() != null
+                            ? r.getDriveId()
+                            : roundToDriveId.get(r.getRoundId());
+                    Map<?, ?> roundMeta = roundMetaById.get(r.getRoundId());
+
+                    CollegeAnalyticsResponse.ShortlistedStudentItem s =
+                            new CollegeAnalyticsResponse.ShortlistedStudentItem();
+                    s.setStudentId(r.getStudentId());
+                    s.setDriveId(resolvedDriveId);
+                    s.setDriveTitle(resolvedDriveId != null
+                            ? driveTitleById.getOrDefault(resolvedDriveId, "Drive #" + resolvedDriveId)
+                            : "-");
+                    s.setRoundId(r.getRoundId());
+                    s.setRoundNumber(roundMeta != null ? parseInteger(roundMeta.get("roundNumber")) : null);
+                    s.setRoundTitle(roundMeta != null && roundMeta.get("title") != null
+                            ? roundMeta.get("title").toString()
+                            : ("Round #" + r.getRoundId()));
+                    s.setMcqScore(r.getMcqScore() != null ? r.getMcqScore() : 0.0);
+                    s.setCodingScore(r.getCodingScore() != null ? r.getCodingScore() : 0.0);
+                    s.setSubjectiveScore(r.getSubjectiveScore() != null ? r.getSubjectiveScore() : 0.0);
+                    s.setTotalScore(r.getTotalScore() != null ? r.getTotalScore() : 0.0);
+                    s.setPercentile(r.getPercentile());
+                    s.setStatus(r.getStatus());
+                    return s;
+                })
+                .collect(Collectors.toList());
+
+        CollegeAnalyticsResponse response = new CollegeAnalyticsResponse();
+        response.setSummary(summary);
+        response.setRoundFunnel(roundFunnel);
+        response.setShortlistedStudents(shortlisted);
+        return response;
+    }
+
+    public PlatformAnalyticsResponse getPlatformAnalytics(String callerRole) {
+        if (!"SUPER_ADMIN".equals(callerRole)) {
+            throw new AccessDeniedException("Access denied.");
+        }
+
+        Map<String, Object> userStats = fetchUserAnalyticsSafe();
+        long totalCompanies = parseLongValue(userStats.get("totalCompanies"));
+        long totalColleges = parseLongValue(userStats.get("totalColleges"));
+        long totalStudents = parseLongValue(userStats.get("totalStudents"));
+
+        List<Map<?, ?>> allDrives = fetchAllDrivesSafe("0", "SUPER_ADMIN");
+        long totalDrives = allDrives.size();
+        long totalRounds = 0L;
+
+        Map<Long, String> driveTitleById = new LinkedHashMap<>();
+        Map<Long, Integer> roundsCountByDrive = new HashMap<>();
+        Map<Long, Long> roundToDriveId = new HashMap<>();
+
+        for (Map<?, ?> d : allDrives) {
+            Long dId = parseLongObj(d.get("id"));
+            if (dId == null) continue;
+            driveTitleById.put(dId, d.get("title") != null ? d.get("title").toString() : ("Drive #" + dId));
+
+            List<Map<?, ?>> rounds = fetchDriveRoundsSafe(dId, "SUPER_ADMIN");
+            roundsCountByDrive.put(dId, rounds.size());
+            totalRounds += rounds.size();
+            for (Map<?, ?> r : rounds) {
+                Long rId = parseLongObj(r.get("id"));
+                if (rId != null) {
+                    roundToDriveId.put(rId, dId);
+                }
+            }
+        }
+
+        List<Result> allResults = resultRepository.findAll();
+        long totalSubmissions = allResults.size();
+        long totalAdvanced = allResults.stream()
+                .filter(r -> r.getStatus() == ResultStatus.ADVANCED)
+                .count();
+        long totalEliminated = allResults.stream()
+                .filter(r -> r.getStatus() == ResultStatus.ELIMINATED)
+                .count();
+        long pendingReviews = allResults.stream()
+                .filter(r -> !r.isSubjectiveReviewed())
+                .count();
+        double overallPassRate = totalSubmissions > 0
+                ? round2((double) totalAdvanced * 100.0 / totalSubmissions)
+                : 0.0;
+
+        PlatformAnalyticsResponse.Summary summary = new PlatformAnalyticsResponse.Summary();
+        summary.setTotalCompanies(totalCompanies);
+        summary.setTotalColleges(totalColleges);
+        summary.setTotalStudents(totalStudents);
+        summary.setTotalDrives(totalDrives);
+        summary.setTotalRounds(totalRounds);
+        summary.setTotalSubmissions(totalSubmissions);
+        summary.setTotalAdvanced(totalAdvanced);
+        summary.setTotalEliminated(totalEliminated);
+        summary.setPendingReviews(pendingReviews);
+        summary.setOverallPassRate(overallPassRate);
+
+        PlatformAnalyticsResponse.ScoreAverages scoreAverages = new PlatformAnalyticsResponse.ScoreAverages();
+        if (allResults.isEmpty()) {
+            scoreAverages.setAvgMcqScore(0.0);
+            scoreAverages.setAvgCodingScore(0.0);
+            scoreAverages.setAvgSubjectiveScore(0.0);
+            scoreAverages.setAvgTotalScore(0.0);
+        } else {
+            scoreAverages.setAvgMcqScore(round2(allResults.stream()
+                    .mapToDouble(r -> r.getMcqScore() != null ? r.getMcqScore() : 0.0)
+                    .average().orElse(0.0)));
+            scoreAverages.setAvgCodingScore(round2(allResults.stream()
+                    .mapToDouble(r -> r.getCodingScore() != null ? r.getCodingScore() : 0.0)
+                    .average().orElse(0.0)));
+            scoreAverages.setAvgSubjectiveScore(round2(allResults.stream()
+                    .mapToDouble(r -> r.getSubjectiveScore() != null ? r.getSubjectiveScore() : 0.0)
+                    .average().orElse(0.0)));
+            scoreAverages.setAvgTotalScore(round2(allResults.stream()
+                    .mapToDouble(r -> r.getTotalScore() != null ? r.getTotalScore() : 0.0)
+                    .average().orElse(0.0)));
+        }
+
+        Map<Long, List<Result>> resultsByDrive = new LinkedHashMap<>();
+        for (Result r : allResults) {
+            Long dId = r.getDriveId() != null ? r.getDriveId() : roundToDriveId.get(r.getRoundId());
+            if (dId == null) continue;
+            resultsByDrive.computeIfAbsent(dId, k -> new ArrayList<>()).add(r);
+            driveTitleById.putIfAbsent(dId, "Drive #" + dId);
+        }
+
+        List<PlatformAnalyticsResponse.DriveBreakdownItem> driveBreakdown = new ArrayList<>();
+        for (Map.Entry<Long, String> entry : driveTitleById.entrySet()) {
+            Long dId = entry.getKey();
+            List<Result> driveResults = resultsByDrive.getOrDefault(dId, Collections.emptyList());
+            long subs = driveResults.size();
+            long adv = driveResults.stream().filter(r -> r.getStatus() == ResultStatus.ADVANCED).count();
+            long elim = driveResults.stream().filter(r -> r.getStatus() == ResultStatus.ELIMINATED).count();
+            double avg = subs > 0
+                    ? round2(driveResults.stream()
+                            .mapToDouble(r -> r.getTotalScore() != null ? r.getTotalScore() : 0.0)
+                            .average().orElse(0.0))
+                    : 0.0;
+            double passRate = subs > 0 ? round2((double) adv * 100.0 / subs) : 0.0;
+
+            PlatformAnalyticsResponse.DriveBreakdownItem item = new PlatformAnalyticsResponse.DriveBreakdownItem();
+            item.setDriveId(dId);
+            item.setDriveTitle(entry.getValue());
+            item.setRoundsCount(roundsCountByDrive.getOrDefault(dId, 0));
+            item.setTotalSubmissions(subs);
+            item.setAdvancedCount(adv);
+            item.setEliminatedCount(elim);
+            item.setAvgScore(avg);
+            item.setPassRate(passRate);
+            driveBreakdown.add(item);
+        }
+
+        PlatformAnalyticsResponse response = new PlatformAnalyticsResponse();
+        response.setSummary(summary);
+        response.setScoreAverages(scoreAverages);
+        response.setDriveBreakdown(driveBreakdown);
+        return response;
+    }
+
+    // ── Downstream Analytics Helpers (Graceful Fallback) ─
+
+    private Set<Long> resolveCollegeScopeIds(String callerUserId) {
+        Set<Long> ids = new LinkedHashSet<>();
+        Long callerId = parseLongObj(callerUserId);
+        if (callerId != null) {
+            ids.add(callerId);
+            try {
+                HttpHeaders headers = new HttpHeaders();
+                headers.set("X-User-Id", callerUserId);
+                Map<?, ?> me = restTemplate.exchange(
+                        authUrl + "/api/v1/users/me",
+                        HttpMethod.GET,
+                        new HttpEntity<>(headers),
+                        Map.class).getBody();
+                if (me != null && me.get("collegeId") != null) {
+                    Long explicitCollegeId = parseLongObj(me.get("collegeId"));
+                    if (explicitCollegeId != null) {
+                        ids.add(explicitCollegeId);
+                    }
+                }
+            } catch (Exception ignored) {
+                // Fallback safely to callerUserId alone
+            }
+        }
+        return ids;
+    }
+
+    private Map<String, Object> fetchUserAnalyticsSafe() {
+        try {
+            HttpHeaders headers = new HttpHeaders();
+            headers.set("X-User-Role", "SUPER_ADMIN");
+            Map<?, ?> raw = restTemplate.exchange(
+                    authUrl + "/api/v1/users/analytics",
+                    HttpMethod.GET,
+                    new HttpEntity<>(headers),
+                    Map.class).getBody();
+            if (raw == null) return Collections.emptyMap();
+            Map<String, Object> out = new HashMap<>();
+            raw.forEach((k, v) -> out.put(String.valueOf(k), v));
+            return out;
+        } catch (Exception e) {
+            return Collections.emptyMap();
+        }
+    }
+
+    private Set<Long> fetchCollegeStudentIdsSafe(Long collegeId, String callerRole) {
+        try {
+            HttpHeaders headers = new HttpHeaders();
+            headers.set("X-User-Role", callerRole);
+            List<?> users = restTemplate.exchange(
+                    authUrl + "/api/v1/users/college/" + collegeId,
+                    HttpMethod.GET,
+                    new HttpEntity<>(headers),
+                    List.class).getBody();
+            if (users == null) return Collections.emptySet();
+            Set<Long> ids = new LinkedHashSet<>();
+            for (Object obj : users) {
+                if (!(obj instanceof Map<?, ?> u)) continue;
+                String role = u.get("role") != null ? u.get("role").toString() : "STUDENT";
+                if (!"STUDENT".equalsIgnoreCase(role)) continue;
+                Long id = parseLongObj(u.get("id"));
+                if (id != null) ids.add(id);
+            }
+            return ids;
+        } catch (Exception e) {
+            return Collections.emptySet();
+        }
+    }
+
+    private List<Long> fetchCollegeAssignedDriveIdsSafe(Long collegeId, String callerRole) {
+        try {
+            HttpHeaders headers = new HttpHeaders();
+            headers.set("X-User-Role", callerRole);
+            List<?> rows = restTemplate.exchange(
+                    enrollmentUrl + "/api/v1/enrollment/college/" + collegeId + "/drives",
+                    HttpMethod.GET,
+                    new HttpEntity<>(headers),
+                    List.class).getBody();
+            if (rows == null) return Collections.emptyList();
+            List<Long> driveIds = new ArrayList<>();
+            for (Object obj : rows) {
+                if (!(obj instanceof Map<?, ?> m)) continue;
+                Long dId = parseLongObj(m.get("driveId"));
+                if (dId != null) driveIds.add(dId);
+            }
+            return driveIds;
+        } catch (Exception e) {
+            return Collections.emptyList();
+        }
+    }
+
+    private List<Map<?, ?>> fetchAllDrivesSafe(String callerUserId, String callerRole) {
+        try {
+            HttpHeaders headers = new HttpHeaders();
+            headers.set("X-User-Id", callerUserId != null ? callerUserId : "0");
+            headers.set("X-User-Role", callerRole);
+            List<?> rows = restTemplate.exchange(
+                    driveUrl + "/api/v1/drives",
+                    HttpMethod.GET,
+                    new HttpEntity<>(headers),
+                    List.class).getBody();
+            if (rows == null) return Collections.emptyList();
+            return rows.stream()
+                    .filter(Map.class::isInstance)
+                    .map(r -> (Map<?, ?>) r)
+                    .collect(Collectors.toList());
+        } catch (Exception e) {
+            return Collections.emptyList();
+        }
+    }
+
+    private List<Map<?, ?>> fetchDriveRoundsSafe(Long driveId, String callerRole) {
+        try {
+            HttpHeaders headers = new HttpHeaders();
+            if (callerRole != null) headers.set("X-User-Role", callerRole);
+            List<?> rows = restTemplate.exchange(
+                    driveUrl + "/api/v1/drives/" + driveId + "/rounds",
+                    HttpMethod.GET,
+                    new HttpEntity<>(headers),
+                    List.class).getBody();
+            if (rows == null) return Collections.emptyList();
+            return rows.stream()
+                    .filter(Map.class::isInstance)
+                    .map(r -> (Map<?, ?>) r)
+                    .collect(Collectors.toList());
+        } catch (Exception e) {
+            return Collections.emptyList();
+        }
+    }
+
+    private List<Map<?, ?>> fetchDriveEnrollmentsSafe(Long driveId, String callerRole) {
+        try {
+            HttpHeaders headers = new HttpHeaders();
+            headers.set("X-User-Role", callerRole);
+            List<?> rows = restTemplate.exchange(
+                    enrollmentUrl + "/api/v1/enrollment/drive/" + driveId + "/students",
+                    HttpMethod.GET,
+                    new HttpEntity<>(headers),
+                    List.class).getBody();
+            if (rows == null) return Collections.emptyList();
+            return rows.stream()
+                    .filter(Map.class::isInstance)
+                    .map(r -> (Map<?, ?>) r)
+                    .collect(Collectors.toList());
+        } catch (Exception e) {
+            return Collections.emptyList();
+        }
+    }
+
+    private Long parseLongObj(Object val) {
+        if (val == null) return null;
+        if (val instanceof Number n) return n.longValue();
+        try {
+            return Long.parseLong(val.toString().trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private long parseLongValue(Object val) {
+        Long parsed = parseLongObj(val);
+        return parsed != null ? parsed : 0L;
+    }
+
+    private double round2(double value) {
+        return BigDecimal.valueOf(value).setScale(2, RoundingMode.HALF_UP).doubleValue();
     }
 }
