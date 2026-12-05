@@ -3,7 +3,7 @@ import {
   Layout, Typography, Table, Modal, Form, Input, Select,
   Button, Tag, Alert, Statistic, Popconfirm, Checkbox,
   Space, Spin, InputNumber, Menu, message, Tooltip, Badge,
-  ConfigProvider, Switch,
+  ConfigProvider, Switch, Drawer,
 } from 'antd';
 import {
   IdcardOutlined, BankOutlined, OrderedListOutlined,
@@ -20,7 +20,13 @@ import NotificationBell from '../../components/NotificationBell';
 import axiosInstance from '../../api/axiosInstance';
 import driveService from '../../services/api/driveService';
 import questionService from '../../services/api/questionService';
-import resultsService from '../../services/api/resultsService';
+import {
+  getRoundResults,
+  getResultReviewDetails,
+  submitSubjectiveReview,
+  finalizeRoundResults,
+  releaseAnswerKey,
+} from '../../api/resultsService';
 
 const { Header, Sider, Content } = Layout;
 const { Title, Text } = Typography;
@@ -2239,79 +2245,91 @@ const RoundsSection = ({ initialDriveId }) => {
 };
 
 // ═══════════════════════════════════════════════════════════════════
-// SECTION 4 — RESULTS
+// SHARED HOOK — DRIVE / ROUND CASCADE + RESULTS + STUDENT ENRICHMENT
 // ═══════════════════════════════════════════════════════════════════
-const ResultsSection = () => {
-  const { user } = useAuth();
+const useRoundResultsFilter = () => {
   const [drives, setDrives] = useState([]);
   const [selectedDriveId, setSelectedDriveId] = useState(null);
   const [rounds, setRounds] = useState([]);
   const [selectedRoundId, setSelectedRoundId] = useState(null);
-  const [activeRound, setActiveRound] = useState(null);
-  const [resultsData, setResultsData] = useState(null);
+  const [results, setResults] = useState([]);
   const [loading, setLoading] = useState(false);
-  const [advancing, setAdvancing] = useState(false);
-  const [releasingKey, setReleasingKey] = useState(false);
-  const [reviewModalOpen, setReviewModalOpen] = useState(false);
-  const [reviewResult, setReviewResult] = useState(null);
-  const [submittingReview, setSubmittingReview] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState('ALL');
-  const [reviewForm] = Form.useForm();
+  const [studentMap, setStudentMap] = useState({});
 
-  // 1. Fetch drives
   const fetchDrives = useCallback(async () => {
     try {
       const res = await driveService.getCompanyDrives();
-      setDrives(res.data || []);
+      const driveList = Array.isArray(res.data) ? res.data : [];
+      setDrives(driveList);
+      setSelectedDriveId((prev) => prev || (driveList.length > 0 ? driveList[0].id : null));
     } catch (e) {
-      message.error(e.response?.data?.error || e.response?.data?.message || e.message || 'Failed to fetch drives');
+      message.error(e.response?.data?.error || e.response?.data?.message || 'Something went wrong');
+    }
+  }, []);
+
+  const fetchStudentsLookup = useCallback(async () => {
+    try {
+      const res = await axiosInstance.get('/api/v1/users?role=STUDENT');
+      const list = Array.isArray(res.data) ? res.data : res.data?.content || [];
+      const map = {};
+      list.forEach((u) => {
+        if (u.id != null) {
+          map[u.id] = u;
+        }
+      });
+      setStudentMap(map);
+    } catch {
+      // Optional enrichment — gracefully fall back to Student #<id>
     }
   }, []);
 
   useEffect(() => {
     fetchDrives();
-  }, [fetchDrives]);
-
-  // 2. Fetch rounds when drive changes
-  const fetchRounds = useCallback(async () => {
-    if (!selectedDriveId) {
-      setRounds([]);
-      setSelectedRoundId(null);
-      setActiveRound(null);
-      setResultsData(null);
-      return;
-    }
-    try {
-      const res = await driveService.getRoundsForDrive(selectedDriveId);
-      const roundList = res.data || [];
-      setRounds(roundList);
-      if (roundList.length > 0 && !selectedRoundId) {
-        setSelectedRoundId(roundList[0].id);
-        setActiveRound(roundList[0]);
-      }
-    } catch (e) {
-      message.error(e.response?.data?.error || e.response?.data?.message || e.message || 'Failed to fetch rounds for drive');
-    }
-  }, [selectedDriveId, selectedRoundId]);
+    fetchStudentsLookup();
+  }, [fetchDrives, fetchStudentsLookup]);
 
   useEffect(() => {
-    fetchRounds();
-  }, [fetchRounds]);
+    let cancelled = false;
+    const loadRounds = async () => {
+      if (!selectedDriveId) {
+        setRounds([]);
+        setSelectedRoundId(null);
+        setResults([]);
+        return;
+      }
+      try {
+        const res = await driveService.getRoundsForDrive(selectedDriveId);
+        if (cancelled) return;
+        const roundList = (Array.isArray(res.data) ? res.data : [])
+          .slice()
+          .sort((a, b) => (a.roundNumber ?? 0) - (b.roundNumber ?? 0));
+        setRounds(roundList);
+        setSelectedRoundId(roundList.length > 0 ? roundList[0].id : null);
+      } catch (e) {
+        if (cancelled) return;
+        message.error(e.response?.data?.error || e.response?.data?.message || 'Something went wrong');
+        setRounds([]);
+        setSelectedRoundId(null);
+      }
+    };
+    loadRounds();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedDriveId]);
 
-  // 3. Fetch candidate results when round changes
   const fetchResults = useCallback(async () => {
     if (!selectedRoundId) {
-      setResultsData(null);
+      setResults([]);
       return;
     }
     setLoading(true);
     try {
-      const res = await resultsService.getResultsForRound(selectedRoundId);
-      setResultsData(res.data || null);
+      const data = await getRoundResults(selectedRoundId);
+      setResults(Array.isArray(data) ? data : []);
     } catch (e) {
-      message.error(e.response?.data?.error || e.response?.data?.message || e.message || 'Failed to fetch results for round');
-      setResultsData(null);
+      message.error(e.response?.data?.error || e.response?.data?.message || 'Something went wrong');
+      setResults([]);
     } finally {
       setLoading(false);
     }
@@ -2321,214 +2339,226 @@ const ResultsSection = () => {
     fetchResults();
   }, [fetchResults]);
 
-  const handleDriveChange = (driveId) => {
-    setSelectedDriveId(driveId);
-    setSelectedRoundId(null);
-    setActiveRound(null);
-    setResultsData(null);
+  const selectedDrive = drives.find((d) => d.id === selectedDriveId) || null;
+  const activeRound = rounds.find((r) => r.id === selectedRoundId) || null;
+
+  return {
+    drives,
+    selectedDriveId,
+    setSelectedDriveId,
+    selectedDrive,
+    rounds,
+    selectedRoundId,
+    setSelectedRoundId,
+    activeRound,
+    results,
+    loading,
+    fetchResults,
+    studentMap,
+  };
+};
+
+// ═══════════════════════════════════════════════════════════════════
+// SECTION 4 — RESULTS
+// ═══════════════════════════════════════════════════════════════════
+const ResultsSection = () => {
+  const {
+    drives,
+    selectedDriveId,
+    setSelectedDriveId,
+    rounds,
+    selectedRoundId,
+    setSelectedRoundId,
+    activeRound,
+    results,
+    loading,
+    fetchResults,
+    studentMap,
+  } = useRoundResultsFilter();
+
+  const [finalizing, setFinalizing] = useState(false);
+  const [finalizeModalOpen, setFinalizeModalOpen] = useState(false);
+  const [releasingKey, setReleasingKey] = useState(false);
+  const [releaseModalOpen, setReleaseModalOpen] = useState(false);
+
+  // Grading Drawer state
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [reviewResult, setReviewResult] = useState(null);
+  const [reviewQuestions, setReviewQuestions] = useState([]);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [gradeInputs, setGradeInputs] = useState({});
+  const [savingGrades, setSavingGrades] = useState(false);
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('ALL');
+
+  const sortedResults = results
+    .slice()
+    .sort((a, b) => (b.totalScore ?? 0) - (a.totalScore ?? 0) || (b.percentile ?? -1) - (a.percentile ?? -1))
+    .map((item, idx) => ({ ...item, rank: idx + 1 }));
+
+  const totalCandidates = sortedResults.length;
+  const averageScore = totalCandidates > 0
+    ? (sortedResults.reduce((acc, r) => acc + (r.totalScore ?? 0), 0) / totalCandidates).toFixed(2)
+    : '0.00';
+  const pendingReviewsCount = sortedResults.filter((r) => !r.subjectiveReviewed).length;
+  const cutoff = activeRound?.cutoffScore;
+  const qualifiedCount = cutoff != null
+    ? sortedResults.filter((r) => (r.totalScore ?? 0) >= cutoff).length
+    : '-';
+  const allKeysReleased = totalCandidates > 0 && sortedResults.every((r) => r.resultKeyReleased);
+
+  const formatStudentLabel = (studentId) => {
+    const info = studentMap[studentId];
+    return info?.name ? info.name : `Student #${studentId}`;
   };
 
-  const handleRoundChange = (roundId) => {
-    setSelectedRoundId(roundId);
-    const round = rounds.find((r) => r.id === roundId);
-    setActiveRound(round || null);
-  };
-
-  // The Engine Trigger: Advance Students
-  const handleAdvanceStudents = async () => {
+  const handleConfirmFinalize = async () => {
     if (!selectedRoundId) return;
-    setAdvancing(true);
+    setFinalizing(true);
     try {
-      const cutoff = activeRound?.cutoffScore ?? 0;
-      const res = await resultsService.advanceStudents(selectedRoundId, {
-        cutoffScore: cutoff,
-      });
-      const summary = res.data;
-      if (summary) {
-        message.success(
-          `Advancement Complete! ${summary.advanced ?? 0} candidate(s) advanced, ${summary.eliminated ?? 0} eliminated against cutoff of ${cutoff} pts.`,
-          5
-        );
-      } else {
-        message.success('Candidates advanced successfully based on round cutoff');
+      const summary = await finalizeRoundResults(selectedRoundId);
+      const failureNote = summary.failures?.length
+        ? ` (${summary.failures.length} enrollment warning(s))`
+        : '';
+      message.success(
+        `Round finalized: ${summary.advanced ?? 0} advanced, ${summary.eliminated ?? 0} eliminated${failureNote}.`,
+        5
+      );
+      if (summary.failures?.length) {
+        message.warning(`${summary.failures.length} student enrollment rollover(s) encountered issues.`);
       }
+      setFinalizeModalOpen(false);
       fetchResults();
     } catch (e) {
-      message.error(e.response?.data?.error || e.response?.data?.message || e.message || 'Failed to advance candidates');
+      message.error(e.response?.data?.error || e.response?.data?.message || 'Something went wrong');
     } finally {
-      setAdvancing(false);
+      setFinalizing(false);
     }
   };
 
-  // Release Key
-  const handleReleaseKey = async () => {
+  const handleConfirmReleaseKey = async () => {
     if (!selectedRoundId) return;
     setReleasingKey(true);
     try {
-      await resultsService.releaseResultKey(selectedRoundId);
-      message.success('Assessment scorecard and result key released to candidates');
+      const res = await releaseAnswerKey(selectedRoundId);
+      message.success(`Answer key released to ${res?.released ?? totalCandidates} candidate(s).`);
+      setReleaseModalOpen(false);
       fetchResults();
     } catch (e) {
-      message.error(e.response?.data?.error || e.response?.data?.message || e.message || 'Failed to release result key');
+      message.error(e.response?.data?.error || e.response?.data?.message || 'Something went wrong');
     } finally {
       setReleasingKey(false);
     }
   };
 
-  // Subjective Review Modal Handlers
-  const openReviewModal = (record) => {
+  const openGradingDrawer = async (record) => {
     setReviewResult(record);
-    reviewForm.resetFields();
-    reviewForm.setFieldsValue({
-      questionId: 1,
-      marksAwarded: record.subjectiveScore || 0,
-    });
-    setReviewModalOpen(true);
+    setReviewQuestions([]);
+    setGradeInputs({});
+    setDrawerOpen(true);
+    setReviewLoading(true);
+    try {
+      const items = await getResultReviewDetails(record.id);
+      const list = Array.isArray(items) ? items : [];
+      setReviewQuestions(list);
+      const initialGrades = {};
+      list.forEach((q) => {
+        initialGrades[q.questionId] = q.marksAwarded ?? 0;
+      });
+      setGradeInputs(initialGrades);
+    } catch (e) {
+      message.error(e.response?.data?.error || e.response?.data?.message || 'Something went wrong');
+    } finally {
+      setReviewLoading(false);
+    }
   };
 
-  const handleReviewSubmit = async (values) => {
+  const hasSubjectiveQuestions = reviewQuestions.some((q) => q.questionType === 'SUBJECTIVE');
+
+  const handleSaveGrades = async () => {
     if (!reviewResult) return;
-    setSubmittingReview(true);
+    const subjectiveItems = reviewQuestions.filter((q) => q.questionType === 'SUBJECTIVE');
+    if (subjectiveItems.length === 0) {
+      setDrawerOpen(false);
+      return;
+    }
+    setSavingGrades(true);
     try {
-      const reviewerId = user?.id || localStorage.getItem('userId') || 1;
-      await resultsService.submitSubjectiveReview(reviewResult.id, {
-        questionId: Number(values.questionId),
-        marksAwarded: Number(values.marksAwarded),
-        reviewedBy: Number(reviewerId),
-      });
-      message.success('Subjective score recorded successfully');
-      setReviewModalOpen(false);
+      const payload = subjectiveItems.map((q) => ({
+        questionId: q.questionId,
+        marksAwarded: gradeInputs[q.questionId] != null && gradeInputs[q.questionId] !== ''
+          ? Number(gradeInputs[q.questionId])
+          : 0,
+      }));
+      await submitSubjectiveReview(reviewResult.id, payload);
+      message.success('Grades saved successfully');
+      setDrawerOpen(false);
       setReviewResult(null);
-      reviewForm.resetFields();
       fetchResults();
     } catch (e) {
-      message.error(e.response?.data?.error || e.response?.data?.message || e.message || 'Failed to submit subjective review');
+      message.error(e.response?.data?.error || e.response?.data?.message || 'Something went wrong');
     } finally {
-      setSubmittingReview(false);
+      setSavingGrades(false);
     }
   };
 
-  // Determine candidate display status
-  const cutoff = activeRound?.cutoffScore ?? 0;
-  const isAdvancementRun = (resultsData?.advanced ?? 0) > 0 || (resultsData?.eliminated ?? 0) > 0;
-
-  const getCandidateStatus = (record) => {
-    if (isAdvancementRun) {
-      return (record.totalScore ?? 0) >= cutoff ? 'ADVANCED' : 'ELIMINATED';
-    }
-    if (record.subjectiveReviewed) {
-      return (record.totalScore ?? 0) >= cutoff ? 'QUALIFIED' : 'EVALUATED';
-    }
-    return 'PENDING';
-  };
-
-  const renderStatusTag = (status) => {
-    const configMap = {
-      ADVANCED: {
-        color: '#10B981',
-        bg: 'rgba(16, 185, 129, 0.12)',
-        border: '1px solid rgba(16, 185, 129, 0.25)',
-        label: 'ADVANCED',
-      },
-      QUALIFIED: {
-        color: '#10B981',
-        bg: 'rgba(16, 185, 129, 0.12)',
-        border: '1px solid rgba(16, 185, 129, 0.25)',
-        label: 'MET CUTOFF',
-      },
-      ELIMINATED: {
-        color: '#EF4444',
-        bg: 'rgba(239, 68, 68, 0.12)',
-        border: '1px solid rgba(239, 68, 68, 0.25)',
-        label: 'ELIMINATED',
-      },
-      EVALUATED: {
-        color: '#3B82F6',
-        bg: 'rgba(59, 130, 246, 0.12)',
-        border: '1px solid rgba(59, 130, 246, 0.25)',
-        label: 'EVALUATED',
-      },
-      PENDING: {
-        color: '#F59E0B',
-        bg: 'rgba(245, 158, 11, 0.12)',
-        border: '1px solid rgba(245, 158, 11, 0.25)',
-        label: 'PENDING REVIEW',
-      },
-    };
-    const cfg = configMap[status] || configMap.PENDING;
-    return (
-      <span style={{
-        color: cfg.color,
-        backgroundColor: cfg.bg,
-        border: cfg.border,
-        padding: '3px 10px',
-        borderRadius: 9999,
-        fontSize: 11,
-        fontWeight: 600,
-        textTransform: 'uppercase',
-        letterSpacing: '0.04em',
-        display: 'inline-flex',
-        alignItems: 'center',
-        gap: 6,
-      }}>
-        <span style={{
-          width: 6,
-          height: 6,
-          borderRadius: '50%',
-          backgroundColor: cfg.color,
-        }} />
-        {cfg.label}
-      </span>
-    );
-  };
-
-  const allResults = resultsData?.results || [];
-  const filteredResults = allResults.filter((r) => {
-    const status = getCandidateStatus(r);
-    const matchesStatus = statusFilter === 'ALL' || status === statusFilter;
+  const filteredResults = sortedResults.filter((r) => {
+    const matchesStatus =
+      statusFilter === 'ALL'
+      || (statusFilter === 'REVIEWED' && r.subjectiveReviewed)
+      || (statusFilter === 'PENDING' && !r.subjectiveReviewed)
+      || r.status === statusFilter;
+    const stu = studentMap[r.studentId];
+    const q = searchQuery.trim().toLowerCase();
     const matchesQuery =
-      !searchQuery ||
-      String(r.studentId).includes(searchQuery) ||
-      String(r.id).includes(searchQuery);
+      !q
+      || String(r.studentId).includes(q)
+      || (stu?.name && stu.name.toLowerCase().includes(q))
+      || (stu?.sapId && stu.sapId.toLowerCase().includes(q));
     return matchesStatus && matchesQuery;
   });
 
   const columns = [
     {
-      title: 'CANDIDATE',
+      title: 'RANK',
+      dataIndex: 'rank',
+      key: 'rank',
+      width: 75,
+      render: (rank) => (
+        <span style={{
+          color: rank <= 3 ? '#60A5FA' : '#A1A1AA',
+          fontWeight: 700,
+          fontFamily: 'monospace',
+          fontSize: 13,
+        }}>
+          #{rank}
+        </span>
+      ),
+    },
+    {
+      title: 'STUDENT',
       dataIndex: 'studentId',
       key: 'studentId',
-      width: 140,
-      render: (v) => (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <div style={{
-            width: 28,
-            height: 28,
-            borderRadius: 6,
-            backgroundColor: '#18181B',
-            border: '1px solid #27272A',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            color: '#3B82F6',
-            fontSize: 12,
-            fontWeight: 700,
-          }}>
-            <TeamOutlined />
-          </div>
+      render: (studentId) => {
+        const info = studentMap[studentId];
+        return (
           <div>
-            <span style={{ color: '#FAFAFA', fontWeight: 600, fontFamily: 'monospace', fontSize: 13 }}>
-              #STU-{v}
-            </span>
+            <div style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 13 }}>
+              {info?.name || `Student #${studentId}`}
+            </div>
+            <div style={{ color: '#71717A', fontSize: 11, fontFamily: 'monospace' }}>
+              {info?.sapId ? `SAP: ${info.sapId}` : `ID #${studentId}`}
+            </div>
           </div>
-        </div>
-      ),
+        );
+      },
     },
     {
       title: 'MCQ SCORE',
       dataIndex: 'mcqScore',
       key: 'mcqScore',
-      width: 110,
+      width: 115,
       render: (v) => (
         <span style={{
           display: 'inline-flex',
@@ -2541,7 +2571,28 @@ const ResultsSection = () => {
           fontWeight: 600,
           fontSize: 12,
         }}>
-          {v ?? 0} pts
+          {v ?? 0}
+        </span>
+      ),
+    },
+    {
+      title: 'CODING (AUTO)',
+      dataIndex: 'codingScore',
+      key: 'codingScore',
+      width: 125,
+      render: (v) => (
+        <span style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          backgroundColor: 'rgba(16, 185, 129, 0.1)',
+          border: '1px solid rgba(16, 185, 129, 0.25)',
+          color: '#34D399',
+          padding: '2px 8px',
+          borderRadius: 6,
+          fontWeight: 600,
+          fontSize: 12,
+        }}>
+          {v ?? 0}
         </span>
       ),
     },
@@ -2549,20 +2600,20 @@ const ResultsSection = () => {
       title: 'SUBJECTIVE',
       dataIndex: 'subjectiveScore',
       key: 'subjectiveScore',
-      width: 120,
-      render: (v, record) => (
+      width: 115,
+      render: (v) => (
         <span style={{
           display: 'inline-flex',
           alignItems: 'center',
-          backgroundColor: record.subjectiveReviewed ? 'rgba(168, 85, 247, 0.1)' : '#18181B',
-          border: `1px solid ${record.subjectiveReviewed ? 'rgba(168, 85, 247, 0.25)' : '#27272A'}`,
-          color: record.subjectiveReviewed ? '#C084FC' : '#71717A',
+          backgroundColor: '#18181B',
+          border: '1px solid #27272A',
+          color: '#A1A1AA',
           padding: '2px 8px',
           borderRadius: 6,
           fontWeight: 600,
           fontSize: 12,
         }}>
-          {v ?? 0} pts
+          {v ?? 0}
         </span>
       ),
     },
@@ -2583,7 +2634,7 @@ const ResultsSection = () => {
           fontWeight: 700,
           fontSize: 13,
         }}>
-          {v ?? 0} pts
+          {v ?? 0}
         </span>
       ),
     },
@@ -2593,30 +2644,52 @@ const ResultsSection = () => {
       key: 'percentile',
       width: 110,
       render: (v) => (
-        <span style={{ color: '#A1A1AA', fontFamily: 'monospace', fontSize: 12, fontWeight: 500 }}>
-          {v != null ? `${Number(v).toFixed(1)}%` : '—'}
+        <span style={{ color: '#A1A1AA', fontFamily: 'monospace', fontSize: 12, fontWeight: 600 }}>
+          {v != null ? `${Number(v).toFixed(2)}%` : '-'}
         </span>
       ),
     },
     {
-      title: 'STATUS',
-      key: 'status',
+      title: 'REVIEW STATUS',
+      dataIndex: 'subjectiveReviewed',
+      key: 'subjectiveReviewed',
       width: 150,
-      render: (_, record) => renderStatusTag(getCandidateStatus(record)),
+      render: (reviewed) => (
+        <span style={{
+          color: reviewed ? '#10B981' : '#F59E0B',
+          backgroundColor: reviewed ? 'rgba(16, 185, 129, 0.12)' : 'rgba(245, 158, 11, 0.12)',
+          border: `1px solid ${reviewed ? 'rgba(16, 185, 129, 0.25)' : 'rgba(245, 158, 11, 0.25)'}`,
+          padding: '3px 10px',
+          borderRadius: 9999,
+          fontSize: 11,
+          fontWeight: 600,
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 6,
+        }}>
+          <span style={{
+            width: 6,
+            height: 6,
+            borderRadius: '50%',
+            backgroundColor: reviewed ? '#10B981' : '#F59E0B',
+          }} />
+          {reviewed ? 'Reviewed' : 'Pending Review'}
+        </span>
+      ),
     },
     {
-      title: 'ACTIONS',
+      title: 'ACTION',
       key: 'actions',
-      width: 140,
+      width: 150,
       align: 'right',
       render: (_, record) => (
         <Button
           size="small"
           style={record.subjectiveReviewed ? btnGhost : btnPrimary}
           icon={<EditOutlined />}
-          onClick={() => openReviewModal(record)}
+          onClick={() => openGradingDrawer(record)}
         >
-          {record.subjectiveReviewed ? 'Re-Grade' : 'Review'}
+          Grade / Review
         </Button>
       ),
     },
@@ -2632,44 +2705,52 @@ const ResultsSection = () => {
             Company Console
           </span>
           <span style={{ color: '#71717A' }}>›</span>
-          <span style={{ color: '#FAFAFA', fontWeight: 600 }}>Results & Assessment Pipeline</span>
+          <span style={{ color: '#FAFAFA', fontWeight: 600 }}>Results &amp; Assessment Pipeline</span>
         </div>
       </div>
 
-      {/* Hero Header */}
+      {/* Hero Header & Action Bar */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginBottom: 24, flexWrap: 'wrap', gap: 16 }}>
         <div>
           <h1 style={{ color: '#FAFAFA', fontSize: 24, fontWeight: 700, margin: 0, letterSpacing: '-0.02em' }}>
-            Results & Evaluations
+            Results &amp; Evaluations
           </h1>
           <p style={{ color: '#A1A1AA', fontSize: 13, margin: '4px 0 0 0' }}>
-            Inspect candidate scores, evaluate subjective responses, and trigger pipeline advancement against cutoffs.
+            Grade subjective and coding submissions, compute percentiles, and release answer keys.
           </p>
         </div>
 
-        {selectedRoundId && resultsData && (
-          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-            <Button
-              style={btnGhost}
-              icon={<CheckCircleOutlined />}
-              onClick={handleReleaseKey}
-              loading={releasingKey}
-            >
-              Release Result Key
-            </Button>
-            <Button
-              style={btnPrimary}
-              icon={<RocketOutlined />}
-              onClick={handleAdvanceStudents}
-              loading={advancing}
-            >
-              Generate Shortlist / Advance Candidates
-            </Button>
-          </div>
-        )}
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          <Button
+            style={{
+              background: allKeysReleased ? '#18181B' : 'rgba(16, 185, 129, 0.1)',
+              borderColor: allKeysReleased ? '#27272A' : 'rgba(16, 185, 129, 0.45)',
+              color: allKeysReleased ? '#71717A' : '#10B981',
+              borderRadius: 8,
+              fontWeight: 600,
+              fontSize: 13,
+              height: 38,
+            }}
+            icon={<CheckCircleOutlined />}
+            disabled={totalCandidates === 0 || allKeysReleased || releasingKey}
+            loading={releasingKey}
+            onClick={() => setReleaseModalOpen(true)}
+          >
+            {allKeysReleased ? 'Answer Key Released' : 'Release Answer Key'}
+          </Button>
+          <Button
+            style={btnPrimary}
+            icon={<RocketOutlined />}
+            disabled={totalCandidates === 0 || finalizing}
+            loading={finalizing}
+            onClick={() => setFinalizeModalOpen(true)}
+          >
+            Evaluate Cutoff &amp; Percentiles
+          </Button>
+        </div>
       </div>
 
-      {/* Cascading Drive & Round Selector Ribbon */}
+      {/* Filter Ribbon */}
       <div style={{
         borderRadius: 12,
         backgroundColor: '#121216',
@@ -2685,101 +2766,62 @@ const ResultsSection = () => {
         <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'center', flex: 1 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <IdcardOutlined style={{ color: '#3B82F6', fontSize: 18 }} />
-            <span style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 13, whiteSpace: 'nowrap' }}>
-              Drive:
-            </span>
+            <span style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 13, whiteSpace: 'nowrap' }}>Drive:</span>
             <Select
               placeholder="Choose a Drive..."
               value={selectedDriveId}
-              onChange={handleDriveChange}
-              style={{ minWidth: 260 }}
-              allowClear
+              onChange={(id) => setSelectedDriveId(id)}
+              style={{ minWidth: 240 }}
               className="dark-select"
               popupClassName="dark-dropdown"
-            >
-              {drives.map((d) => (
-                <Option key={d.id} value={d.id}>
-                  {d.title}
-                </Option>
-              ))}
-            </Select>
+              options={drives.map((d) => ({ value: d.id, label: d.title }))}
+            />
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <OrderedListOutlined style={{ color: '#3B82F6', fontSize: 18 }} />
-            <span style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 13, whiteSpace: 'nowrap' }}>
-              Round:
-            </span>
+            <span style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 13, whiteSpace: 'nowrap' }}>Round:</span>
             <Select
               placeholder="Choose a Round..."
               value={selectedRoundId}
-              onChange={handleRoundChange}
+              onChange={(id) => setSelectedRoundId(id)}
               style={{ minWidth: 260 }}
-              allowClear
               disabled={!selectedDriveId || rounds.length === 0}
               className="dark-select"
               popupClassName="dark-dropdown"
-            >
-              {rounds.map((r) => (
-                <Option key={r.id} value={r.id}>
-                  #{r.roundNumber} — {r.title} (Cutoff: {r.cutoffScore ?? 0} pts)
-                </Option>
-              ))}
-            </Select>
+              options={rounds.map((r) => ({
+                value: r.id,
+                label: `#${r.roundNumber} — ${r.title} (Cutoff: ${r.cutoffScore ?? '-'})`,
+              }))}
+            />
           </div>
         </div>
 
         {selectedRoundId && (
-          <Button
-            style={btnGhost}
-            icon={<ReloadOutlined />}
-            onClick={fetchResults}
-            loading={loading}
-          >
+          <Button style={btnGhost} icon={<ReloadOutlined />} onClick={fetchResults} loading={loading}>
             Refresh
           </Button>
         )}
       </div>
 
-      {/* Results View Container */}
       {!selectedDriveId || !selectedRoundId ? (
         <div style={{
           borderRadius: 12,
           backgroundColor: '#121216',
           border: '1px solid #27272A',
           padding: '64px 20px',
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          justifyContent: 'center',
           textAlign: 'center',
         }}>
-          <div style={{
-            width: 64,
-            height: 64,
-            borderRadius: 16,
-            backgroundColor: '#18181B',
-            border: '1px solid #27272A',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            marginBottom: 16,
-            boxShadow: 'inset 0 1px 1px rgba(255, 255, 255, 0.05)',
-          }}>
-            <BarChartOutlined style={{ fontSize: 30, color: '#71717A' }} />
-          </div>
-          <h3 style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 16, margin: 0 }}>
-            Select Drive & Round
-          </h3>
-          <p style={{ color: '#A1A1AA', fontSize: 13, marginTop: 6, marginBottom: 0, maxWidth: 380 }}>
-            Choose a recruitment drive and active round from the controls above to inspect student test submissions and scorecards.
+          <BarChartOutlined style={{ fontSize: 32, color: '#71717A', marginBottom: 12 }} />
+          <h3 style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 16, margin: 0 }}>Select Drive &amp; Round</h3>
+          <p style={{ color: '#A1A1AA', fontSize: 13, marginTop: 6, marginBottom: 0 }}>
+            Choose a drive and round above to view candidate scores and grade submissions.
           </p>
         </div>
       ) : (
         <>
-          {/* Dynamic 4-Metric Statistics Ribbon */}
+          {/* 4 Compact Metric Cards */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 16, marginBottom: 24 }}>
-            {/* Metric 1: Total Attempted */}
             <div style={{
               position: 'relative', overflow: 'hidden', borderRadius: 12,
               backgroundColor: '#121216', border: '1px solid #27272A',
@@ -2787,45 +2829,21 @@ const ResultsSection = () => {
             }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
                 <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', color: '#A1A1AA', textTransform: 'uppercase' }}>
-                  CANDIDATES ATTEMPTED
+                  TOTAL CANDIDATES
                 </span>
-                <div style={{ width: 30, height: 30, borderRadius: 8, backgroundColor: '#18181B', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#71717A' }}>
+                <div style={{ width: 30, height: 30, borderRadius: 8, backgroundColor: '#18181B', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#3B82F6' }}>
                   <TeamOutlined style={{ fontSize: 15 }} />
                 </div>
               </div>
               <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
                 <span style={{ fontSize: 30, fontWeight: 700, color: '#FAFAFA', letterSpacing: '-0.02em', lineHeight: 1 }}>
-                  {resultsData?.totalAttempted ?? 0}
+                  {totalCandidates}
                 </span>
                 <span style={{ fontSize: 11, color: '#71717A', fontFamily: 'monospace' }}>Submissions</span>
               </div>
               <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: 2, background: 'linear-gradient(90deg, transparent, rgba(59, 130, 246, 0.4), transparent)' }} />
             </div>
 
-            {/* Metric 2: Passing Cutoff */}
-            <div style={{
-              position: 'relative', overflow: 'hidden', borderRadius: 12,
-              backgroundColor: '#121216', border: '1px solid #27272A',
-              padding: '18px 20px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between',
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-                <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', color: '#A1A1AA', textTransform: 'uppercase' }}>
-                  ROUND CUTOFF
-                </span>
-                <div style={{ width: 30, height: 30, borderRadius: 8, backgroundColor: 'rgba(245, 158, 11, 0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#F59E0B' }}>
-                  <OrderedListOutlined style={{ fontSize: 15 }} />
-                </div>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
-                <span style={{ fontSize: 30, fontWeight: 700, color: '#F59E0B', letterSpacing: '-0.02em', lineHeight: 1 }}>
-                  {cutoff}
-                </span>
-                <span style={{ fontSize: 11, color: '#F59E0B', fontWeight: 600 }}>Points Required</span>
-              </div>
-              <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: 2, background: 'linear-gradient(90deg, transparent, rgba(245, 158, 11, 0.4), transparent)' }} />
-            </div>
-
-            {/* Metric 3: Average Score */}
             <div style={{
               position: 'relative', overflow: 'hidden', borderRadius: 12,
               backgroundColor: '#121216', border: '1px solid #27272A',
@@ -2841,14 +2859,13 @@ const ResultsSection = () => {
               </div>
               <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
                 <span style={{ fontSize: 30, fontWeight: 700, color: '#60A5FA', letterSpacing: '-0.02em', lineHeight: 1 }}>
-                  {resultsData?.averageScore ? Number(resultsData.averageScore).toFixed(1) : '0.0'}
+                  {averageScore}
                 </span>
-                <span style={{ fontSize: 11, color: '#71717A', fontFamily: 'monospace' }}>Mean Score</span>
+                <span style={{ fontSize: 11, color: '#71717A', fontFamily: 'monospace' }}>Mean</span>
               </div>
               <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: 2, background: 'linear-gradient(90deg, transparent, rgba(96, 165, 250, 0.4), transparent)' }} />
             </div>
 
-            {/* Metric 4: Advanced Count */}
             <div style={{
               position: 'relative', overflow: 'hidden', borderRadius: 12,
               backgroundColor: '#121216', border: '1px solid #27272A',
@@ -2856,7 +2873,29 @@ const ResultsSection = () => {
             }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
                 <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', color: '#A1A1AA', textTransform: 'uppercase' }}>
-                  ADVANCED TO NEXT
+                  PENDING REVIEWS
+                </span>
+                <div style={{ width: 30, height: 30, borderRadius: 8, backgroundColor: 'rgba(245, 158, 11, 0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#F59E0B' }}>
+                  <EditOutlined style={{ fontSize: 15 }} />
+                </div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
+                <span style={{ fontSize: 30, fontWeight: 700, color: '#F59E0B', letterSpacing: '-0.02em', lineHeight: 1 }}>
+                  {pendingReviewsCount}
+                </span>
+                <span style={{ fontSize: 11, color: '#F59E0B', fontWeight: 600 }}>Needs Grading</span>
+              </div>
+              <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: 2, background: 'linear-gradient(90deg, transparent, rgba(245, 158, 11, 0.4), transparent)' }} />
+            </div>
+
+            <div style={{
+              position: 'relative', overflow: 'hidden', borderRadius: 12,
+              backgroundColor: '#121216', border: '1px solid #27272A',
+              padding: '18px 20px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between',
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+                <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', color: '#A1A1AA', textTransform: 'uppercase' }}>
+                  QUALIFIED
                 </span>
                 <div style={{ width: 30, height: 30, borderRadius: 8, backgroundColor: 'rgba(16, 185, 129, 0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#10B981' }}>
                   <TrophyOutlined style={{ fontSize: 15 }} />
@@ -2864,48 +2903,50 @@ const ResultsSection = () => {
               </div>
               <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
                 <span style={{ fontSize: 30, fontWeight: 700, color: '#10B981', letterSpacing: '-0.02em', lineHeight: 1 }}>
-                  {resultsData?.advanced ?? allResults.filter(r => (r.totalScore ?? 0) >= cutoff).length}
+                  {qualifiedCount}
                 </span>
-                <span style={{ fontSize: 11, color: '#10B981', fontWeight: 600 }}>Qualified</span>
+                <span style={{ fontSize: 11, color: '#10B981', fontWeight: 600 }}>
+                  {cutoff != null ? `Cutoff: ${cutoff}` : 'No Cutoff'}
+                </span>
               </div>
               <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: 2, background: 'linear-gradient(90deg, transparent, rgba(16, 185, 129, 0.4), transparent)' }} />
             </div>
           </div>
 
-          {/* Filter Toolbar */}
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexWrap: 'wrap', gap: 12 }}>
-            <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
-              <Input
-                placeholder="Search by Student ID..."
-                prefix={<SearchOutlined style={{ color: '#71717A', marginRight: 6 }} />}
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                style={{
-                  width: 260,
-                  backgroundColor: '#121216',
-                  border: '1px solid #27272A',
-                  color: '#FAFAFA',
-                  borderRadius: 8,
-                  height: 38,
-                }}
-              />
-              <Select
-                value={statusFilter}
-                onChange={(v) => setStatusFilter(v)}
-                style={{ width: 180 }}
-                className="dark-select"
-                popupClassName="dark-dropdown"
-              >
-                <Option value="ALL">All Statuses</Option>
-                <Option value="ADVANCED">Advanced Only</Option>
-                <Option value="QUALIFIED">Met Cutoff</Option>
-                <Option value="ELIMINATED">Eliminated Only</Option>
-                <Option value="PENDING">Pending Review</Option>
-              </Select>
-            </div>
+          {/* Search & Status Filter */}
+          <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginBottom: 16, flexWrap: 'wrap' }}>
+            <Input
+              placeholder="Search by Student Name, SAP ID, or ID..."
+              prefix={<SearchOutlined style={{ color: '#71717A', marginRight: 6 }} />}
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              style={{
+                width: 300,
+                backgroundColor: '#121216',
+                border: '1px solid #27272A',
+                color: '#FAFAFA',
+                borderRadius: 8,
+                height: 38,
+              }}
+            />
+            <Select
+              value={statusFilter}
+              onChange={(v) => setStatusFilter(v)}
+              style={{ width: 190 }}
+              className="dark-select"
+              popupClassName="dark-dropdown"
+              options={[
+                { value: 'ALL', label: 'All Candidates' },
+                { value: 'REVIEWED', label: 'Reviewed' },
+                { value: 'PENDING', label: 'Pending Review' },
+                { value: 'ADVANCED', label: 'Advanced' },
+                { value: 'ELIMINATED', label: 'Eliminated' },
+                { value: 'UNDER_REVIEW', label: 'Under Review' },
+              ]}
+            />
           </div>
 
-          {/* Data Table */}
+          {/* Leaderboard Table */}
           <div style={{
             borderRadius: 12,
             backgroundColor: '#121216',
@@ -2918,7 +2959,7 @@ const ResultsSection = () => {
               dataSource={filteredResults}
               rowKey="id"
               loading={loading}
-              pagination={filteredResults.length > 10 ? { pageSize: 10, showSizeChanger: false } : false}
+              pagination={{ pageSize: 10, showSizeChanger: false }}
               size="middle"
               className="dark-table"
               locale={{
@@ -2927,7 +2968,7 @@ const ResultsSection = () => {
                     <BarChartOutlined style={{ fontSize: 32, color: '#71717A', marginBottom: 8 }} />
                     <div style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 14 }}>No Test Submissions Yet</div>
                     <div style={{ color: '#A1A1AA', fontSize: 12, marginTop: 4 }}>
-                      Students enrolled in this round have not submitted their assessments yet.
+                      No candidate results are recorded for this round yet.
                     </div>
                   </div>
                 ),
@@ -2937,94 +2978,279 @@ const ResultsSection = () => {
         </>
       )}
 
-      {/* ── Modal: Review Subjective Answer ─────────────────────── */}
+      {/* Confirmation Modal: Evaluate Cutoff & Percentiles */}
       <Modal
-        title={
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <EditOutlined style={{ color: '#3B82F6', fontSize: 18 }} />
-            <span style={{ color: '#FAFAFA', fontWeight: 700, fontSize: 16 }}>
-              Subjective Question Evaluation
-            </span>
-          </div>
-        }
-        open={reviewModalOpen}
-        onCancel={() => {
-          reviewForm.resetFields();
-          setReviewModalOpen(false);
-          setReviewResult(null);
-        }}
-        footer={null}
-        destroyOnClose
-        width={460}
-        styles={{
-          header: { background: '#121216', borderBottom: '1px solid #27272A', padding: '16px 24px' },
-          body: { background: '#121216', padding: '20px 24px' },
-          content: { background: '#121216', border: '1px solid #27272A', borderRadius: 12, overflow: 'hidden' },
-        }}
+        open={finalizeModalOpen}
+        onCancel={() => setFinalizeModalOpen(false)}
+        onOk={handleConfirmFinalize}
+        confirmLoading={finalizing}
+        okText="Finalize & Notify"
+        okButtonProps={{ style: btnPrimary }}
+        cancelButtonProps={{ style: btnGhost }}
+        styles={modalStyles}
+        className="dark-modal"
+        title={<span style={{ color: '#FAFAFA', fontWeight: 700, fontSize: 16 }}>Evaluate Cutoff &amp; Percentiles</span>}
       >
-        {reviewResult && (
+        <div style={{ color: '#A1A1AA', fontSize: 13, lineHeight: 1.65, marginTop: 10 }}>
           <div style={{
-            backgroundColor: '#18181B',
+            background: '#18181B',
             border: '1px solid #27272A',
             borderRadius: 8,
             padding: '12px 14px',
-            marginBottom: 20,
-            fontSize: 13,
-            color: '#A1A1AA',
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
+            marginBottom: 14,
           }}>
-            <span>Student: <strong style={{ color: '#FAFAFA' }}>#STU-{reviewResult.studentId}</strong></span>
-            <span>MCQ Score: <strong style={{ color: '#60A5FA' }}>{reviewResult.mcqScore ?? 0} pts</strong></span>
+            <div style={{ color: '#FAFAFA', fontWeight: 600 }}>
+              Round #{activeRound?.roundNumber}: {activeRound?.title}
+            </div>
+            <div style={{ marginTop: 4, fontSize: 12 }}>
+              Cutoff Score: <strong style={{ color: '#10B981' }}>{cutoff ?? 0} pts</strong>
+              {' · '}
+              Pending Reviews: <strong style={{ color: pendingReviewsCount > 0 ? '#F59E0B' : '#10B981' }}>{pendingReviewsCount}</strong>
+            </div>
+          </div>
+
+          {pendingReviewsCount > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{
+                marginBottom: 14,
+                background: 'rgba(245, 158, 11, 0.12)',
+                border: '1px solid rgba(245, 158, 11, 0.35)',
+                color: '#FBBF24',
+              }}
+              message={`${pendingReviewsCount} candidate(s) still have ungraded subjective/coding questions.`}
+            />
+          )}
+
+          <p style={{ margin: 0 }}>
+            This will compute percentiles, mark candidates as <strong style={{ color: '#10B981' }}>ADVANCED</strong> or{' '}
+            <strong style={{ color: '#EF4444' }}>ELIMINATED</strong>, enroll advanced candidates into the next round (if present), and notify all candidates.
+          </p>
+        </div>
+      </Modal>
+
+      {/* Confirmation Modal: Release Answer Key */}
+      <Modal
+        open={releaseModalOpen}
+        onCancel={() => setReleaseModalOpen(false)}
+        onOk={handleConfirmReleaseKey}
+        confirmLoading={releasingKey}
+        okText="Release Answer Key"
+        okButtonProps={{ style: { ...btnPrimary, background: '#10B981', borderColor: '#10B981' } }}
+        cancelButtonProps={{ style: btnGhost }}
+        styles={modalStyles}
+        className="dark-modal"
+        title={<span style={{ color: '#FAFAFA', fontWeight: 700, fontSize: 16 }}>Release Answer Key</span>}
+      >
+        <p style={{ color: '#A1A1AA', fontSize: 13, lineHeight: 1.65, margin: '10px 0 0' }}>
+          Release the full answer key and question breakdown for <strong style={{ color: '#FAFAFA' }}>Round #{activeRound?.roundNumber}: {activeRound?.title}</strong> to all {totalCandidates} candidate(s)? Candidates will receive a notification.
+        </p>
+      </Modal>
+
+      {/* Grading Drawer (640px Dark Theme) */}
+      <Drawer
+        open={drawerOpen}
+        onClose={() => { setDrawerOpen(false); setReviewResult(null); }}
+        width={640}
+        title={
+          reviewResult && (
+            <div>
+              <div style={{ color: '#FAFAFA', fontWeight: 700, fontSize: 16 }}>
+                Grade / Review — {formatStudentLabel(reviewResult.studentId)}
+              </div>
+              <div style={{ color: '#A1A1AA', fontSize: 12, marginTop: 4, fontWeight: 400 }}>
+                Total: <strong style={{ color: '#10B981' }}>{reviewResult.totalScore ?? 0}</strong>
+                {' · '}MCQ: <strong style={{ color: '#60A5FA' }}>{reviewResult.mcqScore ?? 0}</strong>
+                {' · '}Coding (Auto): <strong style={{ color: '#34D399' }}>{reviewResult.codingScore ?? 0}</strong>
+                {' · '}Subjective: <strong style={{ color: '#FAFAFA' }}>{reviewResult.subjectiveScore ?? 0}</strong>
+              </div>
+            </div>
+          )
+        }
+        styles={{
+          header: { background: '#121216', borderBottom: '1px solid #27272A' },
+          body: { background: '#09090B', padding: 20 },
+          footer: { background: '#121216', borderTop: '1px solid #27272A', padding: '12px 20px' },
+        }}
+        closeIcon={<CloseCircleOutlined style={{ color: '#71717A', fontSize: 16 }} />}
+        footer={
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+            <Button style={btnGhost} onClick={() => setDrawerOpen(false)}>Cancel</Button>
+            <Button
+              style={btnPrimary}
+              loading={savingGrades}
+              disabled={reviewLoading || !hasSubjectiveQuestions}
+              onClick={handleSaveGrades}
+            >
+              Save Grades
+            </Button>
+          </div>
+        }
+      >
+        {reviewLoading ? (
+          <div style={{ textAlign: 'center', padding: 48 }}>
+            <Spin size="large" />
+          </div>
+        ) : reviewQuestions.length === 0 ? (
+          <div style={{
+            background: '#121216',
+            border: '1px solid #27272A',
+            borderRadius: 10,
+            padding: 36,
+            textAlign: 'center',
+            color: '#A1A1AA',
+          }}>
+            This round has no SUBJECTIVE or CODING questions requiring manual grading.
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            {reviewQuestions.map((q, idx) => {
+              const isCodingQ = q.questionType === 'CODING';
+              const hasAnswer = Boolean(q.subjectiveAnswer && q.subjectiveAnswer.trim());
+              return (
+                <div
+                  key={q.questionId}
+                  style={{
+                    background: '#121216',
+                    border: '1px solid #27272A',
+                    borderRadius: 10,
+                    padding: 16,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
+                    <Space size={8}>
+                      <span style={{ color: '#FAFAFA', fontWeight: 700, fontSize: 13 }}>Q{idx + 1}</span>
+                      <Tag
+                        color={isCodingQ ? 'green' : 'blue'}
+                        style={{ borderRadius: 9999, fontSize: 11, fontWeight: 600, margin: 0 }}
+                      >
+                        {q.questionType}
+                      </Tag>
+                      {isCodingQ && q.codeLanguage && (
+                        <Tag style={{
+                          background: '#18181B',
+                          borderColor: '#27272A',
+                          color: '#A1A1AA',
+                          borderRadius: 6,
+                          fontSize: 11,
+                          margin: 0,
+                        }}>
+                          {String(q.codeLanguage).toLowerCase()}
+                        </Tag>
+                      )}
+                    </Space>
+                    <span style={{ color: '#10B981', fontSize: 12, fontWeight: 600 }}>
+                      Max Marks: {q.marks}
+                    </span>
+                  </div>
+
+                  <div style={{ color: '#E4E4E7', fontSize: 13, lineHeight: 1.6, marginBottom: 12, whiteSpace: 'pre-wrap' }}>
+                    {q.questionText}
+                  </div>
+
+                  <div style={{ marginBottom: 14 }}>
+                    <div style={{ color: '#71717A', fontSize: 11, fontWeight: 600, textTransform: 'uppercase', marginBottom: 6 }}>
+                      Candidate Response
+                    </div>
+                    {!hasAnswer ? (
+                      <div style={{
+                        padding: 12,
+                        borderRadius: 8,
+                        background: '#09090B',
+                        border: '1px solid #27272A',
+                        color: '#71717A',
+                        fontStyle: 'italic',
+                        fontSize: 12,
+                      }}>
+                        No answer submitted
+                      </div>
+                    ) : isCodingQ ? (
+                      <pre style={{
+                        margin: 0,
+                        padding: 12,
+                        borderRadius: 8,
+                        background: '#09090B',
+                        border: '1px solid #27272A',
+                        color: '#E4E4E7',
+                        fontFamily: "'JetBrains Mono', monospace",
+                        fontSize: 12,
+                        overflowX: 'auto',
+                        lineHeight: 1.55,
+                      }}>
+                        {q.subjectiveAnswer}
+                      </pre>
+                    ) : (
+                      <div style={{
+                        padding: 12,
+                        borderRadius: 8,
+                        background: '#09090B',
+                        border: '1px solid #27272A',
+                        color: '#E4E4E7',
+                        fontSize: 13,
+                        lineHeight: 1.6,
+                        whiteSpace: 'pre-wrap',
+                      }}>
+                        {q.subjectiveAnswer}
+                      </div>
+                    )}
+                  </div>
+
+                  {isCodingQ || q.autoGraded ? (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderTop: '1px solid #27272A', paddingTop: 12 }}>
+                      <span style={{ color: '#A1A1AA', fontSize: 12, fontWeight: 600 }}>
+                        Test-Case Grading
+                      </span>
+                      {q.passedAllTestCases === true ? (
+                        <Tag style={{
+                          background: 'rgba(16, 185, 129, 0.14)',
+                          borderColor: 'rgba(16, 185, 129, 0.35)',
+                          color: '#10B981',
+                          borderRadius: 9999,
+                          fontSize: 12,
+                          fontWeight: 600,
+                          margin: 0,
+                          padding: '2px 10px',
+                        }}>
+                          Auto-Graded: Passed ({q.passedTestCases ?? 0}/{q.totalTestCases ?? 0}) — +{q.marksAwarded ?? q.marks} pts
+                        </Tag>
+                      ) : (
+                        <Tag style={{
+                          background: 'rgba(239, 68, 68, 0.12)',
+                          borderColor: 'rgba(239, 68, 68, 0.35)',
+                          color: '#EF4444',
+                          borderRadius: 9999,
+                          fontSize: 12,
+                          fontWeight: 600,
+                          margin: 0,
+                          padding: '2px 10px',
+                        }}>
+                          Auto-Graded: Failed ({q.passedTestCases ?? 0}/{q.totalTestCases ?? 0}) — 0 pts
+                        </Tag>
+                      )}
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderTop: '1px solid #27272A', paddingTop: 12 }}>
+                      <span style={{ color: '#A1A1AA', fontSize: 12, fontWeight: 600 }}>
+                        Marks Awarded (0 – {q.marks})
+                      </span>
+                      <InputNumber
+                        min={0}
+                        max={q.marks}
+                        step={1}
+                        value={gradeInputs[q.questionId]}
+                        onChange={(val) => setGradeInputs((prev) => ({ ...prev, [q.questionId]: val }))}
+                        className="dark-input"
+                        style={{ width: 120 }}
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
-
-        <Form
-          form={reviewForm}
-          layout="vertical"
-          onFinish={handleReviewSubmit}
-          className="dark-form"
-        >
-          <Form.Item
-            name="questionId"
-            label="Subjective Question ID"
-            rules={[{ required: true, message: 'Question ID is required' }]}
-          >
-            <InputNumber
-              min={1}
-              style={{ width: '100%' }}
-              className="dark-input"
-              placeholder="e.g. 1"
-            />
-          </Form.Item>
-
-          <Form.Item
-            name="marksAwarded"
-            label="Marks Awarded"
-            rules={[{ required: true, message: 'Marks awarded is required' }]}
-          >
-            <InputNumber
-              min={0}
-              max={100}
-              step={0.5}
-              style={{ width: '100%' }}
-              className="dark-input"
-              placeholder="e.g. 8.5"
-            />
-          </Form.Item>
-
-          <Form.Item style={{ marginBottom: 0, marginTop: 24 }}>
-            <Button
-              style={{ ...btnPrimary, width: '100%', height: 42, justifyContent: 'center' }}
-              htmlType="submit"
-              loading={submittingReview}
-            >
-              Submit Evaluation Score
-            </Button>
-          </Form.Item>
-        </Form>
-      </Modal>
+      </Drawer>
     </>
   );
 };
@@ -3033,115 +3259,45 @@ const ResultsSection = () => {
 // SECTION 5 — SHORTLIST
 // ═══════════════════════════════════════════════════════════════════
 const ShortlistSection = () => {
-  const [drives, setDrives] = useState([]);
-  const [selectedDriveId, setSelectedDriveId] = useState(null);
-  const [rounds, setRounds] = useState([]);
-  const [selectedRoundId, setSelectedRoundId] = useState(null);
-  const [activeRound, setActiveRound] = useState(null);
-  const [resultsData, setResultsData] = useState(null);
-  const [loading, setLoading] = useState(false);
+  const {
+    drives,
+    selectedDriveId,
+    setSelectedDriveId,
+    selectedDrive,
+    rounds,
+    selectedRoundId,
+    setSelectedRoundId,
+    activeRound,
+    results,
+    loading,
+    fetchResults,
+    studentMap,
+  } = useRoundResultsFilter();
+
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Fetch drives
-  const fetchDrives = useCallback(async () => {
-    try {
-      const res = await driveService.getCompanyDrives();
-      setDrives(res.data || []);
-    } catch (e) {
-      message.error(e.response?.data?.error || e.response?.data?.message || e.message || 'Failed to fetch drives');
-    }
-  }, []);
+  const cutoff = activeRound?.cutoffScore;
 
-  useEffect(() => {
-    fetchDrives();
-  }, [fetchDrives]);
+  const shortlistedCandidates = results
+    .filter((r) => (cutoff != null && (r.totalScore ?? 0) >= cutoff) || r.status === 'ADVANCED')
+    .slice()
+    .sort((a, b) => (b.totalScore ?? 0) - (a.totalScore ?? 0) || (b.percentile ?? -1) - (a.percentile ?? -1))
+    .map((r, idx) => ({ ...r, rank: idx + 1 }));
 
-  // Fetch rounds for selected drive
-  const fetchRounds = useCallback(async () => {
-    if (!selectedDriveId) {
-      setRounds([]);
-      setSelectedRoundId(null);
-      setActiveRound(null);
-      setResultsData(null);
-      return;
-    }
-    try {
-      const res = await driveService.getRoundsForDrive(selectedDriveId);
-      const roundList = res.data || [];
-      setRounds(roundList);
-      if (roundList.length > 0 && !selectedRoundId) {
-        setSelectedRoundId(roundList[0].id);
-        setActiveRound(roundList[0]);
-      }
-    } catch (e) {
-      message.error(e.response?.data?.error || e.response?.data?.message || e.message || 'Failed to fetch rounds for drive');
-    }
-  }, [selectedDriveId, selectedRoundId]);
+  const filteredShortlist = shortlistedCandidates.filter((r) => {
+    const stu = studentMap[r.studentId];
+    const q = searchQuery.trim().toLowerCase();
+    return !q
+      || String(r.studentId).includes(q)
+      || (stu?.name && stu.name.toLowerCase().includes(q))
+      || (stu?.sapId && stu.sapId.toLowerCase().includes(q));
+  });
 
-  useEffect(() => {
-    fetchRounds();
-  }, [fetchRounds]);
-
-  // Fetch results for selected round
-  const fetchResults = useCallback(async () => {
-    if (!selectedRoundId) {
-      setResultsData(null);
-      return;
-    }
-    setLoading(true);
-    try {
-      const res = await resultsService.getResultsForRound(selectedRoundId);
-      setResultsData(res.data || null);
-    } catch (e) {
-      message.error(e.response?.data?.error || e.response?.data?.message || e.message || 'Failed to fetch shortlist');
-      setResultsData(null);
-    } finally {
-      setLoading(false);
-    }
-  }, [selectedRoundId]);
-
-  useEffect(() => {
-    fetchResults();
-  }, [fetchResults]);
-
-  const handleDriveChange = (driveId) => {
-    setSelectedDriveId(driveId);
-    setSelectedRoundId(null);
-    setActiveRound(null);
-    setResultsData(null);
+  const escapeCsvCell = (val) => {
+    const s = String(val ?? '');
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
 
-  const handleRoundChange = (roundId) => {
-    setSelectedRoundId(roundId);
-    const round = rounds.find((r) => r.id === roundId);
-    setActiveRound(round || null);
-  };
-
-  const selectedDrive = drives.find((d) => d.id === selectedDriveId);
-  const cutoff = activeRound?.cutoffScore ?? 0;
-
-  // Filter strictly for advanced/qualified candidates who met the cutoff
-  const allResults = resultsData?.results || [];
-  const shortlistedCandidates = allResults
-    .filter((r) => (r.totalScore ?? 0) >= cutoff)
-    .sort((a, b) => (b.totalScore ?? 0) - (a.totalScore ?? 0) || (b.percentile ?? 0) - (a.percentile ?? 0));
-
-  const filteredShortlist = shortlistedCandidates.filter((r) =>
-    !searchQuery ||
-    String(r.studentId).includes(searchQuery) ||
-    String(r.id).includes(searchQuery)
-  );
-
-  // Dynamic statistics
-  const totalShortlisted = shortlistedCandidates.length;
-  const highestScore = shortlistedCandidates.length > 0
-    ? Math.max(...shortlistedCandidates.map((r) => r.totalScore ?? 0))
-    : 0;
-  const avgShortlistScore = shortlistedCandidates.length > 0
-    ? (shortlistedCandidates.reduce((acc, r) => acc + (r.totalScore ?? 0), 0) / shortlistedCandidates.length).toFixed(1)
-    : '0.0';
-
-  // Export to CSV Function
   const handleExportCsv = () => {
     if (shortlistedCandidates.length === 0) {
       message.warning('No shortlisted candidates to export');
@@ -3151,142 +3307,84 @@ const ShortlistSection = () => {
     const headers = [
       'Rank',
       'Student ID',
+      'Student Name',
+      'SAP ID',
       'MCQ Score',
+      'Coding Score',
       'Subjective Score',
       'Total Score',
       'Percentile',
-      'Status',
-      'Drive Title',
-      'Round Number',
     ];
 
-    const rows = shortlistedCandidates.map((r, idx) => [
-      idx + 1,
-      `STU-${r.studentId}`,
-      r.mcqScore ?? 0,
-      r.subjectiveScore ?? 0,
-      r.totalScore ?? 0,
-      r.percentile != null ? `${Number(r.percentile).toFixed(1)}%` : 'N/A',
-      'ADVANCED',
-      `"${selectedDrive?.title || 'Drive'}"`,
-      `"Round #${activeRound?.roundNumber || selectedRoundId}"`,
-    ]);
+    const rows = shortlistedCandidates.map((r) => {
+      const stu = studentMap[r.studentId];
+      return [
+        r.rank,
+        r.studentId,
+        stu?.name || `Student #${r.studentId}`,
+        stu?.sapId || '',
+        r.mcqScore ?? 0,
+        r.codingScore ?? 0,
+        r.subjectiveScore ?? 0,
+        r.totalScore ?? 0,
+        r.percentile != null ? `${Number(r.percentile).toFixed(2)}%` : '-',
+      ].map(escapeCsvCell).join(',');
+    });
 
-    const csvContent =
-      'data:text/csv;charset=utf-8,' +
-      [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
-
-    const encodedUri = encodeURI(csvContent);
+    const csvString = '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
+    const blob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    const safeDriveTitle = (selectedDrive?.title || 'drive').replace(/[^a-zA-Z0-9]/g, '_');
-    link.setAttribute(
-      'download',
-      `Shortlist_${safeDriveTitle}_Round_${activeRound?.roundNumber || '1'}.csv`
-    );
+    const drivePart = (selectedDrive?.title || 'drive').replace(/\s+/g, '_');
+    const roundPart = activeRound?.roundNumber ?? selectedRoundId ?? '1';
+    link.href = url;
+    link.download = `shortlist_${drivePart}_round${roundPart}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
 
     message.success('Shortlist exported to CSV successfully');
   };
 
-  const medalColors = ['#FFD700', '#E2E8F0', '#CD7F32'];
-
   const columns = [
     {
       title: 'RANK',
+      dataIndex: 'rank',
       key: 'rank',
       width: 80,
-      render: (_, __, idx) => {
-        const isTop3 = idx < 3;
-        return (
-          <div style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            width: 32,
-            height: 32,
-            borderRadius: 8,
-            background: isTop3 ? `${medalColors[idx]}20` : '#18181B',
-            border: isTop3 ? `1.5px solid ${medalColors[idx]}` : '1px solid #27272A',
-            color: isTop3 ? medalColors[idx] : '#A1A1AA',
-            fontWeight: 800,
-            fontSize: 13,
-          }}>
-            #{idx + 1}
-          </div>
-        );
-      },
-    },
-    {
-      title: 'CANDIDATE ID',
-      dataIndex: 'studentId',
-      key: 'studentId',
-      render: (v) => (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <div style={{
-            width: 28,
-            height: 28,
-            borderRadius: 6,
-            backgroundColor: '#18181B',
-            border: '1px solid #27272A',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            color: '#3B82F6',
-            fontSize: 12,
-            fontWeight: 700,
-          }}>
-            <TeamOutlined />
-          </div>
-          <div>
-            <span style={{ color: '#FAFAFA', fontWeight: 600, fontFamily: 'monospace', fontSize: 13 }}>
-              #STU-{v}
-            </span>
-          </div>
-        </div>
-      ),
-    },
-    {
-      title: 'MCQ SCORE',
-      dataIndex: 'mcqScore',
-      key: 'mcqScore',
-      width: 120,
-      render: (v) => (
+      render: (rank) => (
         <span style={{
-          display: 'inline-flex',
-          alignItems: 'center',
-          backgroundColor: 'rgba(59, 130, 246, 0.1)',
-          border: '1px solid rgba(59, 130, 246, 0.25)',
-          color: '#60A5FA',
-          padding: '2px 8px',
-          borderRadius: 6,
-          fontWeight: 600,
-          fontSize: 12,
+          color: rank <= 3 ? '#10B981' : '#A1A1AA',
+          fontWeight: 700,
+          fontFamily: 'monospace',
+          fontSize: 13,
         }}>
-          {v ?? 0} pts
+          #{rank}
         </span>
       ),
     },
     {
-      title: 'SUBJECTIVE',
-      dataIndex: 'subjectiveScore',
-      key: 'subjectiveScore',
-      width: 120,
-      render: (v) => (
-        <span style={{
-          display: 'inline-flex',
-          alignItems: 'center',
-          backgroundColor: 'rgba(168, 85, 247, 0.1)',
-          border: '1px solid rgba(168, 85, 247, 0.25)',
-          color: '#C084FC',
-          padding: '2px 8px',
-          borderRadius: 6,
-          fontWeight: 600,
-          fontSize: 12,
-        }}>
-          {v ?? 0} pts
+      title: 'STUDENT',
+      dataIndex: 'studentId',
+      key: 'studentId',
+      render: (studentId) => {
+        const info = studentMap[studentId];
+        return (
+          <span style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 13 }}>
+            {info?.name || `Student #${studentId}`}
+          </span>
+        );
+      },
+    },
+    {
+      title: 'SAP ID',
+      dataIndex: 'studentId',
+      key: 'sapId',
+      width: 140,
+      render: (studentId) => (
+        <span style={{ color: '#A1A1AA', fontFamily: 'monospace', fontSize: 12 }}>
+          {studentMap[studentId]?.sapId || '-'}
         </span>
       ),
     },
@@ -3299,15 +3397,15 @@ const ShortlistSection = () => {
         <span style={{
           display: 'inline-flex',
           alignItems: 'center',
-          backgroundColor: 'rgba(16, 185, 129, 0.15)',
-          border: '1px solid rgba(16, 185, 129, 0.35)',
+          backgroundColor: 'rgba(16, 185, 129, 0.12)',
+          border: '1px solid rgba(16, 185, 129, 0.3)',
           color: '#10B981',
           padding: '3px 10px',
           borderRadius: 6,
-          fontWeight: 800,
-          fontSize: 14,
+          fontWeight: 700,
+          fontSize: 13,
         }}>
-          {v ?? 0} pts
+          {v ?? 0}
         </span>
       ),
     },
@@ -3318,44 +3416,42 @@ const ShortlistSection = () => {
       width: 120,
       render: (v) => (
         <span style={{ color: '#A1A1AA', fontFamily: 'monospace', fontSize: 12, fontWeight: 600 }}>
-          {v != null ? `${Number(v).toFixed(1)}%` : '—'}
+          {v != null ? `${Number(v).toFixed(2)}%` : '-'}
         </span>
       ),
     },
     {
       title: 'STATUS',
+      dataIndex: 'status',
       key: 'status',
-      width: 130,
-      render: () => (
-        <span style={{
-          color: '#10B981',
-          backgroundColor: 'rgba(16, 185, 129, 0.12)',
-          border: '1px solid rgba(16, 185, 129, 0.25)',
-          padding: '3px 10px',
-          borderRadius: 9999,
-          fontSize: 11,
-          fontWeight: 600,
-          textTransform: 'uppercase',
-          letterSpacing: '0.04em',
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: 6,
-        }}>
+      width: 140,
+      render: (status) => {
+        const label = status || 'ADVANCED';
+        const isAdv = label === 'ADVANCED';
+        const isPending = label === 'UNDER_REVIEW';
+        const color = isAdv ? '#10B981' : isPending ? '#F59E0B' : '#3B82F6';
+        const bg = isAdv ? 'rgba(16, 185, 129, 0.12)' : isPending ? 'rgba(245, 158, 11, 0.12)' : 'rgba(59, 130, 246, 0.12)';
+        const border = isAdv ? 'rgba(16, 185, 129, 0.25)' : isPending ? 'rgba(245, 158, 11, 0.25)' : 'rgba(59, 130, 246, 0.25)';
+        return (
           <span style={{
-            width: 6,
-            height: 6,
-            borderRadius: '50%',
-            backgroundColor: '#10B981',
-          }} />
-          ADVANCED
-        </span>
-      ),
+            color,
+            backgroundColor: bg,
+            border: `1px solid ${border}`,
+            padding: '3px 10px',
+            borderRadius: 9999,
+            fontSize: 11,
+            fontWeight: 600,
+            textTransform: 'uppercase',
+          }}>
+            {label}
+          </span>
+        );
+      },
     },
   ];
 
   return (
     <>
-      {/* Top Breadcrumb */}
       <div style={{ display: 'flex', alignItems: 'center', marginBottom: 20 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, color: '#A1A1AA' }}>
           <span style={{ color: '#71717A', display: 'flex', alignItems: 'center', gap: 4 }}>
@@ -3367,30 +3463,28 @@ const ShortlistSection = () => {
         </div>
       </div>
 
-      {/* Hero Header */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginBottom: 24, flexWrap: 'wrap', gap: 16 }}>
         <div>
           <h1 style={{ color: '#FAFAFA', fontSize: 24, fontWeight: 700, margin: 0, letterSpacing: '-0.02em', display: 'flex', alignItems: 'center', gap: 10 }}>
-            <TrophyOutlined style={{ color: '#FFD700' }} />
+            <TrophyOutlined style={{ color: '#10B981' }} />
             Candidate Shortlist
           </h1>
           <p style={{ color: '#A1A1AA', fontSize: 13, margin: '4px 0 0 0' }}>
-            Finalized list of top-performing candidates who qualified above the round cutoff score.
+            Candidates who met the round cutoff score or were marked ADVANCED.
           </p>
         </div>
 
-        {selectedRoundId && shortlistedCandidates.length > 0 && (
-          <Button
-            style={btnPrimary}
-            icon={<DownloadOutlined />}
-            onClick={handleExportCsv}
-          >
-            Export to CSV ({shortlistedCandidates.length})
-          </Button>
-        )}
+        <Button
+          style={btnPrimary}
+          icon={<DownloadOutlined />}
+          disabled={shortlistedCandidates.length === 0}
+          onClick={handleExportCsv}
+        >
+          Export CSV ({shortlistedCandidates.length})
+        </Button>
       </div>
 
-      {/* Cascading Drive & Round Selector Ribbon */}
+      {/* Filter Ribbon */}
       <div style={{
         borderRadius: 12,
         backgroundColor: '#121216',
@@ -3406,202 +3500,68 @@ const ShortlistSection = () => {
         <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'center', flex: 1 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <IdcardOutlined style={{ color: '#3B82F6', fontSize: 18 }} />
-            <span style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 13, whiteSpace: 'nowrap' }}>
-              Drive:
-            </span>
+            <span style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 13, whiteSpace: 'nowrap' }}>Drive:</span>
             <Select
               placeholder="Choose a Drive..."
               value={selectedDriveId}
-              onChange={handleDriveChange}
-              style={{ minWidth: 260 }}
-              allowClear
+              onChange={(id) => setSelectedDriveId(id)}
+              style={{ minWidth: 240 }}
               className="dark-select"
               popupClassName="dark-dropdown"
-            >
-              {drives.map((d) => (
-                <Option key={d.id} value={d.id}>
-                  {d.title}
-                </Option>
-              ))}
-            </Select>
+              options={drives.map((d) => ({ value: d.id, label: d.title }))}
+            />
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <OrderedListOutlined style={{ color: '#3B82F6', fontSize: 18 }} />
-            <span style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 13, whiteSpace: 'nowrap' }}>
-              Round:
-            </span>
+            <span style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 13, whiteSpace: 'nowrap' }}>Round:</span>
             <Select
               placeholder="Choose a Round..."
               value={selectedRoundId}
-              onChange={handleRoundChange}
+              onChange={(id) => setSelectedRoundId(id)}
               style={{ minWidth: 260 }}
-              allowClear
               disabled={!selectedDriveId || rounds.length === 0}
               className="dark-select"
               popupClassName="dark-dropdown"
-            >
-              {rounds.map((r) => (
-                <Option key={r.id} value={r.id}>
-                  #{r.roundNumber} — {r.title} (Cutoff: {r.cutoffScore ?? 0} pts)
-                </Option>
-              ))}
-            </Select>
+              options={rounds.map((r) => ({
+                value: r.id,
+                label: `#${r.roundNumber} — ${r.title} (Cutoff: ${r.cutoffScore ?? '-'})`,
+              }))}
+            />
           </div>
         </div>
 
         {selectedRoundId && (
-          <Button
-            style={btnGhost}
-            icon={<ReloadOutlined />}
-            onClick={fetchResults}
-            loading={loading}
-          >
+          <Button style={btnGhost} icon={<ReloadOutlined />} onClick={fetchResults} loading={loading}>
             Refresh
           </Button>
         )}
       </div>
 
-      {/* Shortlist Container */}
       {!selectedDriveId || !selectedRoundId ? (
         <div style={{
           borderRadius: 12,
           backgroundColor: '#121216',
           border: '1px solid #27272A',
           padding: '64px 20px',
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          justifyContent: 'center',
           textAlign: 'center',
         }}>
-          <div style={{
-            width: 64,
-            height: 64,
-            borderRadius: 16,
-            backgroundColor: '#18181B',
-            border: '1px solid #27272A',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            marginBottom: 16,
-            boxShadow: 'inset 0 1px 1px rgba(255, 255, 255, 0.05)',
-          }}>
-            <TrophyOutlined style={{ fontSize: 30, color: '#FFD700' }} />
-          </div>
-          <h3 style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 16, margin: 0 }}>
-            Select Drive & Round
-          </h3>
-          <p style={{ color: '#A1A1AA', fontSize: 13, marginTop: 6, marginBottom: 0, maxWidth: 380 }}>
-            Choose a recruitment drive and round above to view ranked shortlisted candidates who cleared the assessment.
+          <TrophyOutlined style={{ fontSize: 32, color: '#71717A', marginBottom: 12 }} />
+          <h3 style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 16, margin: 0 }}>Select Drive &amp; Round</h3>
+          <p style={{ color: '#A1A1AA', fontSize: 13, marginTop: 6, marginBottom: 0 }}>
+            Choose a drive and round above to view shortlisted candidates.
           </p>
         </div>
       ) : (
         <>
-          {/* Dynamic 4-Metric Statistics Ribbon */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 16, marginBottom: 24 }}>
-            {/* Metric 1: Shortlisted Total */}
-            <div style={{
-              position: 'relative', overflow: 'hidden', borderRadius: 12,
-              backgroundColor: '#121216', border: '1px solid #27272A',
-              padding: '18px 20px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between',
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-                <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', color: '#A1A1AA', textTransform: 'uppercase' }}>
-                  SHORTLISTED CANDIDATES
-                </span>
-                <div style={{ width: 30, height: 30, borderRadius: 8, backgroundColor: 'rgba(255, 215, 0, 0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#FFD700' }}>
-                  <TrophyOutlined style={{ fontSize: 15 }} />
-                </div>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
-                <span style={{ fontSize: 30, fontWeight: 700, color: '#FFD700', letterSpacing: '-0.02em', lineHeight: 1 }}>
-                  {totalShortlisted}
-                </span>
-                <span style={{ fontSize: 11, color: '#FFD700', fontWeight: 600 }}>Qualified</span>
-              </div>
-              <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: 2, background: 'linear-gradient(90deg, transparent, rgba(255, 215, 0, 0.4), transparent)' }} />
-            </div>
-
-            {/* Metric 2: Passing Cutoff */}
-            <div style={{
-              position: 'relative', overflow: 'hidden', borderRadius: 12,
-              backgroundColor: '#121216', border: '1px solid #27272A',
-              padding: '18px 20px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between',
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-                <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', color: '#A1A1AA', textTransform: 'uppercase' }}>
-                  ROUND CUTOFF SCORE
-                </span>
-                <div style={{ width: 30, height: 30, borderRadius: 8, backgroundColor: 'rgba(245, 158, 11, 0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#F59E0B' }}>
-                  <OrderedListOutlined style={{ fontSize: 15 }} />
-                </div>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
-                <span style={{ fontSize: 30, fontWeight: 700, color: '#F59E0B', letterSpacing: '-0.02em', lineHeight: 1 }}>
-                  {cutoff}
-                </span>
-                <span style={{ fontSize: 11, color: '#F59E0B', fontWeight: 600 }}>Points Baseline</span>
-              </div>
-              <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: 2, background: 'linear-gradient(90deg, transparent, rgba(245, 158, 11, 0.4), transparent)' }} />
-            </div>
-
-            {/* Metric 3: Highest Score */}
-            <div style={{
-              position: 'relative', overflow: 'hidden', borderRadius: 12,
-              backgroundColor: '#121216', border: '1px solid #27272A',
-              padding: '18px 20px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between',
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-                <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', color: '#A1A1AA', textTransform: 'uppercase' }}>
-                  TOP SCORE ACHIEVED
-                </span>
-                <div style={{ width: 30, height: 30, borderRadius: 8, backgroundColor: 'rgba(16, 185, 129, 0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#10B981' }}>
-                  <CheckCircleOutlined style={{ fontSize: 15 }} />
-                </div>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
-                <span style={{ fontSize: 30, fontWeight: 700, color: '#10B981', letterSpacing: '-0.02em', lineHeight: 1 }}>
-                  {highestScore}
-                </span>
-                <span style={{ fontSize: 11, color: '#71717A', fontFamily: 'monospace' }}>pts (Rank #1)</span>
-              </div>
-              <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: 2, background: 'linear-gradient(90deg, transparent, rgba(16, 185, 129, 0.4), transparent)' }} />
-            </div>
-
-            {/* Metric 4: Average Score */}
-            <div style={{
-              position: 'relative', overflow: 'hidden', borderRadius: 12,
-              backgroundColor: '#121216', border: '1px solid #27272A',
-              padding: '18px 20px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between',
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-                <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', color: '#A1A1AA', textTransform: 'uppercase' }}>
-                  SHORTLIST MEAN SCORE
-                </span>
-                <div style={{ width: 30, height: 30, borderRadius: 8, backgroundColor: 'rgba(59, 130, 246, 0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#3B82F6' }}>
-                  <BarChartOutlined style={{ fontSize: 15 }} />
-                </div>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
-                <span style={{ fontSize: 30, fontWeight: 700, color: '#60A5FA', letterSpacing: '-0.02em', lineHeight: 1 }}>
-                  {avgShortlistScore}
-                </span>
-                <span style={{ fontSize: 11, color: '#71717A', fontFamily: 'monospace' }}>pts Average</span>
-              </div>
-              <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: 2, background: 'linear-gradient(90deg, transparent, rgba(96, 165, 250, 0.4), transparent)' }} />
-            </div>
-          </div>
-
-          {/* Search Filter */}
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexWrap: 'wrap', gap: 12 }}>
+          <div style={{ marginBottom: 16 }}>
             <Input
-              placeholder="Search shortlisted candidates by ID..."
+              placeholder="Search shortlisted candidates by name, SAP ID, or ID..."
               prefix={<SearchOutlined style={{ color: '#71717A', marginRight: 6 }} />}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               style={{
-                width: 280,
+                width: 320,
                 backgroundColor: '#121216',
                 border: '1px solid #27272A',
                 color: '#FAFAFA',
@@ -3611,7 +3571,6 @@ const ShortlistSection = () => {
             />
           </div>
 
-          {/* Shortlist Data Table */}
           <div style={{
             borderRadius: 12,
             backgroundColor: '#121216',
@@ -3624,7 +3583,7 @@ const ShortlistSection = () => {
               dataSource={filteredShortlist}
               rowKey="id"
               loading={loading}
-              pagination={filteredShortlist.length > 10 ? { pageSize: 10, showSizeChanger: false } : false}
+              pagination={{ pageSize: 10, showSizeChanger: false }}
               size="middle"
               className="dark-table"
               locale={{
@@ -3633,7 +3592,7 @@ const ShortlistSection = () => {
                     <TrophyOutlined style={{ fontSize: 32, color: '#71717A', marginBottom: 8 }} />
                     <div style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 14 }}>No Candidates Shortlisted Yet</div>
                     <div style={{ color: '#A1A1AA', fontSize: 12, marginTop: 4 }}>
-                      No candidates currently meet or exceed the cutoff score of {cutoff} pts for this round.
+                      No candidates currently meet the cutoff score{cutoff != null ? ` of ${cutoff}` : ''} or are marked ADVANCED.
                     </div>
                   </div>
                 ),
