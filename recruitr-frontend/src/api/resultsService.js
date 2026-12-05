@@ -35,6 +35,17 @@ export const getAnswerKey = async (resultId) => {
   return response.data;
 };
 
+export const getCollegeAnalytics = async (driveId) => {
+  const params = driveId != null && driveId !== '' ? { driveId } : {};
+  const response = await axiosInstance.get('/api/v1/results/analytics/college', { params });
+  return response.data;
+};
+
+export const getPlatformAnalytics = async () => {
+  const response = await axiosInstance.get('/api/v1/results/analytics/platform');
+  return response.data;
+};
+
 export const getNotifications = async () => {
   const response = await axiosInstance.get('/api/v1/notifications');
   return response.data;
@@ -58,6 +69,8 @@ export const resultsService = {
   releaseAnswerKey,
   getMyResults,
   getAnswerKey,
+  getCollegeAnalytics,
+  getPlatformAnalytics,
   getNotifications,
   markNotificationRead,
   markAllNotificationsRead,
