@@ -2,18 +2,20 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Layout, Table, Modal, Button, Tag, Space, Menu, message,
-  Tooltip, ConfigProvider, Checkbox, Input,
+  Tooltip, ConfigProvider, Checkbox, Input, Spin,
 } from 'antd';
 import {
   FileTextOutlined, SafetyCertificateOutlined, LogoutOutlined,
-  SettingOutlined, ReloadOutlined, SearchOutlined,
+  ReloadOutlined, SearchOutlined,
   CheckCircleOutlined, ClockCircleOutlined, PlayCircleOutlined,
   LockOutlined, WarningOutlined, FullscreenOutlined,
-  SyncOutlined, BookOutlined,
+  SyncOutlined, BookOutlined, TrophyOutlined, BarChartOutlined,
+  EyeOutlined, CloseCircleOutlined,
 } from '@ant-design/icons';
 import { useAuth } from '../../auth/AuthContext';
 import NotificationBell from '../../components/NotificationBell';
 import examService from '../../api/examService';
+import { getMyResults, getAnswerKey } from '../../api/resultsService';
 
 const { Header, Sider, Content } = Layout;
 
@@ -45,6 +47,7 @@ const theme = {
 
 const SECTIONS = {
   ASSESSMENTS: 'ASSESSMENTS',
+  RESULTS:     'RESULTS',
   GUIDELINES:  'GUIDELINES',
 };
 
@@ -53,6 +56,11 @@ const sectionMeta = {
     icon: <FileTextOutlined />,
     label: 'My Assessments',
     desc: 'Enrolled placement drives and active test rounds',
+  },
+  [SECTIONS.RESULTS]: {
+    icon: <TrophyOutlined />,
+    label: 'My Results',
+    desc: 'Scores, percentiles, advancement status, and answer keys',
   },
   [SECTIONS.GUIDELINES]: {
     icon: <SafetyCertificateOutlined />,
@@ -564,7 +572,472 @@ const MyAssessmentsSection = ({ userId }) => {
 };
 
 // ═══════════════════════════════════════════════════════════════════
-// SECTION 2 — EXAM GUIDELINES
+// SECTION 2 — MY RESULTS & ANSWER KEY VIEWER
+// ═══════════════════════════════════════════════════════════════════
+const MyResultsSection = ({ userId }) => {
+  const [results, setResults] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [keyModalOpen, setKeyModalOpen] = useState(false);
+  const [keyLoading, setKeyLoading] = useState(false);
+  const [selectedResult, setSelectedResult] = useState(null);
+  const [answerKeyItems, setAnswerKeyItems] = useState([]);
+
+  const fetchResults = useCallback(async () => {
+    if (!userId) return;
+    setLoading(true);
+    try {
+      const data = await getMyResults(userId);
+      setResults(Array.isArray(data) ? data : []);
+    } catch (e) {
+      message.error(e.response?.data?.error || e.response?.data?.message || 'Something went wrong');
+      setResults([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [userId]);
+
+  useEffect(() => {
+    fetchResults();
+  }, [fetchResults]);
+
+  const openAnswerKeyModal = async (record) => {
+    setSelectedResult(record);
+    setAnswerKeyItems([]);
+    setKeyModalOpen(true);
+    setKeyLoading(true);
+    try {
+      const items = await getAnswerKey(record.resultId);
+      setAnswerKeyItems(Array.isArray(items) ? items : []);
+    } catch (e) {
+      message.error(e.response?.data?.error || e.response?.data?.message || 'Something went wrong');
+      setKeyModalOpen(false);
+    } finally {
+      setKeyLoading(false);
+    }
+  };
+
+  const gradedCount = results.filter((r) => r.status && r.status !== 'UNDER_REVIEW').length;
+  const percentiles = results.map((r) => r.percentile).filter((p) => p != null);
+  const highestPercentile = percentiles.length > 0
+    ? `${Math.max(...percentiles).toFixed(2)}%`
+    : '-';
+  const advancedCount = results.filter((r) => r.status === 'ADVANCED').length;
+
+  const renderStatusTag = (status) => {
+    const cfgMap = {
+      ADVANCED: {
+        color: '#10B981',
+        bg: 'rgba(16, 185, 129, 0.12)',
+        border: 'rgba(16, 185, 129, 0.3)',
+        label: 'ADVANCED',
+      },
+      ELIMINATED: {
+        color: '#EF4444',
+        bg: 'rgba(239, 68, 68, 0.12)',
+        border: 'rgba(239, 68, 68, 0.3)',
+        label: 'ELIMINATED',
+      },
+      UNDER_REVIEW: {
+        color: '#F59E0B',
+        bg: 'rgba(245, 158, 11, 0.12)',
+        border: 'rgba(245, 158, 11, 0.3)',
+        label: 'UNDER REVIEW',
+      },
+    };
+    const cfg = cfgMap[status] || cfgMap.UNDER_REVIEW;
+    return (
+      <span style={{
+        color: cfg.color,
+        background: cfg.bg,
+        border: `1px solid ${cfg.border}`,
+        borderRadius: 9999,
+        padding: '3px 10px',
+        fontSize: 11,
+        fontWeight: 600,
+        display: 'inline-block',
+      }}>
+        {cfg.label}
+      </span>
+    );
+  };
+
+  const columns = [
+    {
+      title: 'DRIVE TITLE',
+      dataIndex: 'driveTitle',
+      key: 'driveTitle',
+      render: (t, r) => (
+        <span style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 13 }}>
+          {t || (r.driveId ? `Drive #${r.driveId}` : '-')}
+        </span>
+      ),
+    },
+    {
+      title: 'ROUND TITLE',
+      dataIndex: 'roundTitle',
+      key: 'roundTitle',
+      render: (t, r) => (
+        <span style={{ color: '#FAFAFA', fontSize: 13 }}>
+          {t
+            ? (r.roundNumber ? `Round ${r.roundNumber}: ${t}` : t)
+            : `Round #${r.roundId}`}
+        </span>
+      ),
+    },
+    {
+      title: 'MCQ SCORE',
+      dataIndex: 'mcqScore',
+      key: 'mcqScore',
+      render: (v) => (
+        <span style={{ color: '#60A5FA', fontFamily: "'JetBrains Mono', monospace", fontWeight: 600 }}>
+          {v ?? 0}
+        </span>
+      ),
+    },
+    {
+      title: 'CODING (AUTO)',
+      dataIndex: 'codingScore',
+      key: 'codingScore',
+      render: (v) => (
+        <span style={{ color: '#34D399', fontFamily: "'JetBrains Mono', monospace", fontWeight: 600 }}>
+          {v ?? 0}
+        </span>
+      ),
+    },
+    {
+      title: 'SUBJECTIVE',
+      dataIndex: 'subjectiveScore',
+      key: 'subjectiveScore',
+      render: (v) => (
+        <span style={{ color: '#A1A1AA', fontFamily: "'JetBrains Mono', monospace", fontWeight: 600 }}>
+          {v ?? 0}
+        </span>
+      ),
+    },
+    {
+      title: 'TOTAL SCORE',
+      dataIndex: 'totalScore',
+      key: 'totalScore',
+      render: (v) => (
+        <span style={{ color: '#10B981', fontFamily: "'JetBrains Mono', monospace", fontWeight: 700 }}>
+          {v ?? 0}
+        </span>
+      ),
+    },
+    {
+      title: 'PERCENTILE',
+      dataIndex: 'percentile',
+      key: 'percentile',
+      render: (v) => (
+        v != null ? (
+          <Tag color="blue" style={{ borderRadius: 9999, fontFamily: "'JetBrains Mono', monospace", fontSize: 11, fontWeight: 600 }}>
+            {Number(v).toFixed(2)}%
+          </Tag>
+        ) : (
+          <span style={{ color: '#71717A', fontFamily: "'JetBrains Mono', monospace" }}>-</span>
+        )
+      ),
+    },
+    {
+      title: 'STATUS',
+      dataIndex: 'status',
+      key: 'status',
+      render: (s) => renderStatusTag(s),
+    },
+    {
+      title: 'ACTION',
+      key: 'action',
+      render: (_, record) => {
+        const released = record.resultKeyReleased === true;
+        const btn = (
+          <Button
+            size="small"
+            style={released ? btnPrimary : {
+              background: '#18181B',
+              borderColor: '#27272A',
+              color: '#71717A',
+              borderRadius: theme.radius,
+            }}
+            icon={<EyeOutlined />}
+            disabled={!released}
+            onClick={() => openAnswerKeyModal(record)}
+          >
+            View Answer Key
+          </Button>
+        );
+        return released ? btn : (
+          <Tooltip title="Key not released yet">
+            <span style={{ display: 'inline-block' }}>{btn}</span>
+          </Tooltip>
+        );
+      },
+    },
+  ];
+
+  return (
+    <>
+      <div style={sectionHeader}>
+        <div>
+          <h2 style={pageTitle}>My Results</h2>
+          <p style={sectionSubtext}>Inspect round scores, percentiles, advancement decisions, and released answer keys</p>
+        </div>
+        <Button style={btnGhost} icon={<ReloadOutlined />} onClick={fetchResults} loading={loading}>
+          Refresh
+        </Button>
+      </div>
+
+      {/* 3 Metric Cards */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 16, marginBottom: 28 }}>
+        <MetricCard
+          title="ASSESSMENTS GRADED"
+          value={gradedCount}
+          subtitle="finalized rounds"
+          icon={<BarChartOutlined />}
+          color="#3B82F6"
+        />
+        <MetricCard
+          title="HIGHEST PERCENTILE"
+          value={highestPercentile}
+          subtitle="peak standing"
+          icon={<TrophyOutlined />}
+          color="#F59E0B"
+        />
+        <MetricCard
+          title="ROUNDS ADVANCED"
+          value={advancedCount}
+          subtitle="shortlisted"
+          icon={<CheckCircleOutlined />}
+          color="#10B981"
+        />
+      </div>
+
+      {/* Results Table */}
+      <div className="dark-table">
+        <Table
+          dataSource={results}
+          columns={columns}
+          loading={loading}
+          rowKey="resultId"
+          pagination={{ pageSize: 10 }}
+          size="middle"
+          style={{ background: 'transparent' }}
+          locale={{ emptyText: 'No assessment results available yet' }}
+        />
+      </div>
+
+      {/* Answer Key Modal */}
+      <Modal
+        open={keyModalOpen}
+        onCancel={() => { setKeyModalOpen(false); setSelectedResult(null); }}
+        footer={[
+          <Button key="close" style={btnGhost} onClick={() => setKeyModalOpen(false)}>
+            Close
+          </Button>,
+        ]}
+        styles={modalStyles}
+        width={760}
+        className="dark-modal"
+        title={
+          selectedResult && (
+            <div>
+              <div style={{ color: '#FAFAFA', fontWeight: 700, fontSize: 17 }}>
+                Answer Key — {selectedResult.roundTitle || `Round #${selectedResult.roundId}`}
+              </div>
+              <div style={{ color: '#A1A1AA', fontSize: 12, marginTop: 4, fontWeight: 400 }}>
+                Total Score: <strong style={{ color: '#10B981' }}>{selectedResult.totalScore ?? 0}</strong>
+                {' · '}MCQ: <strong style={{ color: '#60A5FA' }}>{selectedResult.mcqScore ?? 0}</strong>
+                {' · '}Coding (Auto): <strong style={{ color: '#34D399' }}>{selectedResult.codingScore ?? 0}</strong>
+                {' · '}Subjective: <strong style={{ color: '#FAFAFA' }}>{selectedResult.subjectiveScore ?? 0}</strong>
+              </div>
+            </div>
+          )
+        }
+      >
+        <div style={{ maxHeight: '65vh', overflowY: 'auto', paddingRight: 4, marginTop: 12 }}>
+          {keyLoading ? (
+            <div style={{ textAlign: 'center', padding: 48 }}>
+              <Spin size="large" />
+            </div>
+          ) : answerKeyItems.length === 0 ? (
+            <div style={{ textAlign: 'center', padding: 32, color: '#71717A' }}>
+              No questions found for this assessment.
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {answerKeyItems.map((q, idx) => {
+                const qType = q.questionType || 'MCQ';
+                return (
+                  <div
+                    key={q.questionId}
+                    style={{
+                      background: '#09090B',
+                      border: '1px solid #27272A',
+                      borderRadius: 10,
+                      padding: 16,
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
+                      <Space size={8}>
+                        <span style={{ color: '#FAFAFA', fontWeight: 700, fontSize: 13 }}>Q{idx + 1}</span>
+                        <Tag
+                          color={qType === 'MCQ' ? 'blue' : qType === 'CODING' ? 'green' : 'purple'}
+                          style={{ borderRadius: 9999, fontSize: 11, fontWeight: 600, margin: 0 }}
+                        >
+                          {qType}
+                        </Tag>
+                        {qType === 'CODING' && q.codeLanguage && (
+                          <Tag style={{
+                            background: '#18181B',
+                            borderColor: '#27272A',
+                            color: '#A1A1AA',
+                            borderRadius: 6,
+                            fontSize: 11,
+                            margin: 0,
+                          }}>
+                            {String(q.codeLanguage).toLowerCase()}
+                          </Tag>
+                        )}
+                      </Space>
+                      <span style={{ color: '#A1A1AA', fontSize: 12, fontWeight: 600 }}>
+                        {q.marks} Marks
+                      </span>
+                    </div>
+
+                    <div style={{ color: '#E4E4E7', fontSize: 13, lineHeight: 1.6, marginBottom: 12, whiteSpace: 'pre-wrap' }}>
+                      {q.questionText}
+                    </div>
+
+                    {qType === 'MCQ' ? (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        {Object.entries(q.options || {}).map(([optKey, optText]) => {
+                          const isCorrectOpt = q.correctOption === optKey;
+                          const isSelectedOpt = q.selectedOption === optKey;
+                          const isWrongSelection = isSelectedOpt && !q.isCorrect;
+
+                          let bg = '#121216';
+                          let border = '#27272A';
+                          let textColor = '#D4D4D8';
+                          if (isCorrectOpt) {
+                            bg = 'rgba(16, 185, 129, 0.12)';
+                            border = 'rgba(16, 185, 129, 0.45)';
+                            textColor = '#34D399';
+                          } else if (isWrongSelection) {
+                            bg = 'rgba(239, 68, 68, 0.12)';
+                            border = 'rgba(239, 68, 68, 0.45)';
+                            textColor = '#FCA5A5';
+                          }
+
+                          return (
+                            <div
+                              key={optKey}
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                gap: 10,
+                                padding: '8px 12px',
+                                borderRadius: 6,
+                                background: bg,
+                                border: `1px solid ${border}`,
+                                color: textColor,
+                                fontSize: 12,
+                              }}
+                            >
+                              <span>
+                                <strong>{optKey})</strong> {optText}
+                              </span>
+                              <Space size={6}>
+                                {isSelectedOpt && (
+                                  q.isCorrect
+                                    ? <CheckCircleOutlined style={{ color: '#10B981' }} />
+                                    : <CloseCircleOutlined style={{ color: '#EF4444' }} />
+                                )}
+                                {isCorrectOpt && (
+                                  <span style={{ fontSize: 11, fontWeight: 600, color: '#10B981' }}>
+                                    Correct
+                                  </span>
+                                )}
+                              </Space>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div>
+                        {!q.subjectiveAnswer || !q.subjectiveAnswer.trim() ? (
+                          <div style={{
+                            padding: 10,
+                            borderRadius: 6,
+                            background: '#121216',
+                            border: '1px solid #27272A',
+                            color: '#71717A',
+                            fontStyle: 'italic',
+                            fontSize: 12,
+                            marginBottom: 8,
+                          }}>
+                            No answer submitted
+                          </div>
+                        ) : qType === 'CODING' ? (
+                          <pre style={{
+                            margin: '0 0 8px',
+                            padding: 12,
+                            borderRadius: 6,
+                            background: '#121216',
+                            border: '1px solid #27272A',
+                            color: '#E4E4E7',
+                            fontFamily: "'JetBrains Mono', monospace",
+                            fontSize: 12,
+                            overflowX: 'auto',
+                          }}>
+                            {q.subjectiveAnswer}
+                          </pre>
+                        ) : (
+                          <div style={{
+                            marginBottom: 8,
+                            padding: 10,
+                            borderRadius: 6,
+                            background: '#121216',
+                            border: '1px solid #27272A',
+                            color: '#E4E4E7',
+                            fontSize: 12,
+                            lineHeight: 1.6,
+                            whiteSpace: 'pre-wrap',
+                          }}>
+                            {q.subjectiveAnswer}
+                          </div>
+                        )}
+                        {qType === 'CODING' ? (
+                          <div style={{
+                            fontSize: 12,
+                            fontWeight: 600,
+                            color: q.passedAllTestCases === true ? '#10B981' : '#EF4444',
+                          }}>
+                            {q.passedAllTestCases === true
+                              ? `Auto-Graded: Passed (${q.passedTestCases ?? 0}/${q.totalTestCases ?? 0}) — +${q.marksAwarded ?? q.marks} / ${q.marks} pts`
+                              : `Auto-Graded: Failed (${q.passedTestCases ?? 0}/${q.totalTestCases ?? 0}) — 0 / ${q.marks} pts`}
+                          </div>
+                        ) : (
+                          <div style={{ fontSize: 12, fontWeight: 600, color: q.marksAwarded != null ? '#10B981' : '#F59E0B' }}>
+                            {q.marksAwarded != null
+                              ? `Marks awarded: ${q.marksAwarded} / ${q.marks}`
+                              : 'Not graded'}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </Modal>
+    </>
+  );
+};
+
+// ═══════════════════════════════════════════════════════════════════
+// SECTION 3 — EXAM GUIDELINES
 // ═══════════════════════════════════════════════════════════════════
 const ExamGuidelinesSection = () => {
   const rules = [
@@ -642,6 +1115,8 @@ const StudentDashboard = () => {
     switch (activeSection) {
       case SECTIONS.ASSESSMENTS:
         return <MyAssessmentsSection userId={userId} />;
+      case SECTIONS.RESULTS:
+        return <MyResultsSection userId={userId} />;
       case SECTIONS.GUIDELINES:
         return <ExamGuidelinesSection />;
       default:
