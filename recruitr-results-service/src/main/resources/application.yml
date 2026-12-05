@@ -19,6 +19,7 @@ spring:
         format_sql: true
 
 services:
+  auth-url: http://localhost:8081
   exam-url: http://localhost:8084
   drive-url: http://localhost:8082
   enrollment-url: http://localhost:8083
