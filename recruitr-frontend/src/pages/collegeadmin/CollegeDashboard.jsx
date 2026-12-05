@@ -10,11 +10,17 @@ import {
   SearchOutlined, ReloadOutlined, UploadOutlined,
   BankOutlined, UserAddOutlined, FileTextOutlined,
   CheckCircleOutlined, CloseCircleOutlined,
-  ClockCircleOutlined,
+  ClockCircleOutlined, BarChartOutlined,
+  DownloadOutlined, TrophyOutlined,
 } from '@ant-design/icons';
+import {
+  ResponsiveContainer, BarChart, Bar, XAxis, YAxis,
+  CartesianGrid, Tooltip as RechartsTooltip, Legend,
+} from 'recharts';
 import { useAuth } from '../../auth/AuthContext';
 import NotificationBell from '../../components/NotificationBell';
 import enrollmentService from '../../api/enrollmentService';
+import { getCollegeAnalytics } from '../../api/resultsService';
 import axiosInstance from '../../api/axiosInstance';
 
 const { Header, Sider, Content } = Layout;
@@ -58,12 +64,14 @@ const SECTIONS = {
   DRIVES:     'DRIVES',
   STUDENTS:   'STUDENTS',
   ENROLLMENTS:'ENROLLMENTS',
+  ANALYTICS:  'ANALYTICS',
 };
 
 const sectionMeta = {
   [SECTIONS.DRIVES]:      { icon: <IdcardOutlined />,     label: 'Assigned Drives',     desc: 'Drives assigned to your college' },
   [SECTIONS.STUDENTS]:    { icon: <TeamOutlined />,       label: 'Student Directory',   desc: 'Manage your student roster' },
   [SECTIONS.ENROLLMENTS]: { icon: <FileTextOutlined />,   label: 'Drive Enrollments',   desc: 'Enroll students & upload CSVs' },
+  [SECTIONS.ANALYTICS]:   { icon: <BarChartOutlined />,   label: 'Placement Analytics', desc: 'Round funnel & shortlisted students' },
 };
 
 // ── Reusable style fragments ──────────────────────────────────────
@@ -818,6 +826,473 @@ const DriveEnrollmentsSection = ({ userId, selectedDrive }) => {
 };
 
 // ═══════════════════════════════════════════════════════════════════
+// SECTION 4 — PLACEMENT ANALYTICS
+// ═══════════════════════════════════════════════════════════════════
+const escapeCsvCell = (value) => {
+  const str = value == null ? '' : String(value);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+};
+
+const FunnelChartTooltip = ({ active, payload }) => {
+  if (!active || !payload || payload.length === 0) return null;
+  const row = payload[0]?.payload;
+  return (
+    <div style={{
+      background: '#121216',
+      border: '1px solid #27272A',
+      borderRadius: 8,
+      padding: '10px 14px',
+      boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
+      minWidth: 190,
+    }}>
+      <div style={{ color: '#FAFAFA', fontWeight: 700, fontSize: 12, marginBottom: 4 }}>
+        {row?.fullLabel || row?.name}
+      </div>
+      {row?.driveTitle && (
+        <div style={{ color: '#71717A', fontSize: 11, marginBottom: 8 }}>{row.driveTitle}</div>
+      )}
+      {payload.map((entry) => (
+        <div key={entry.dataKey} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 3 }}>
+          <span style={{ color: entry.color, fontWeight: 500 }}>{entry.name}</span>
+          <span style={{ color: '#FAFAFA', fontWeight: 700, fontFamily: "'JetBrains Mono', monospace" }}>{entry.value}</span>
+        </div>
+      ))}
+      <div style={{ borderTop: '1px solid #27272A', marginTop: 6, paddingTop: 6, fontSize: 11, color: '#A1A1AA', display: 'flex', justifyContent: 'space-between' }}>
+        <span>Avg Score: <strong style={{ color: '#FAFAFA' }}>{Number(row?.avgScore ?? 0).toFixed(2)}</strong></span>
+        <span>Pass: <strong style={{ color: '#10B981' }}>{Number(row?.passRate ?? 0).toFixed(1)}%</strong></span>
+      </div>
+    </div>
+  );
+};
+
+const PlacementAnalyticsSection = ({ userId }) => {
+  const [drives, setDrives] = useState([]);
+  const [selectedDriveId, setSelectedDriveId] = useState('ALL');
+  const [analytics, setAnalytics] = useState(null);
+  const [studentMap, setStudentMap] = useState({});
+  const [loading, setLoading] = useState(false);
+
+  const loadSupportingData = useCallback(async () => {
+    try {
+      const [assignedRes, studentsRes] = await Promise.allSettled([
+        enrollmentService.getAssignedDrives(userId),
+        enrollmentService.getCollegeStudents(userId),
+      ]);
+
+      if (studentsRes.status === 'fulfilled') {
+        const map = {};
+        (studentsRes.value?.data || []).forEach((s) => {
+          map[s.id] = s;
+        });
+        setStudentMap(map);
+      }
+
+      if (assignedRes.status === 'fulfilled') {
+        const assignments = Array.isArray(assignedRes.value?.data)
+          ? assignedRes.value.data
+          : assignedRes.value?.data?.content || [];
+        const details = await Promise.allSettled(
+          assignments.map((a) => axiosInstance.get(`/api/v1/drives/${a.driveId}`))
+        );
+        const enriched = assignments.map((a, idx) => ({
+          driveId: a.driveId,
+          title: details[idx]?.status === 'fulfilled'
+            ? (details[idx].value?.data?.title || `Drive #${a.driveId}`)
+            : `Drive #${a.driveId}`,
+        }));
+        setDrives(enriched);
+      }
+    } catch (e) {
+      console.error('Failed to load analytics metadata:', e);
+    }
+  }, [userId]);
+
+  const fetchAnalytics = useCallback(async () => {
+    setLoading(true);
+    try {
+      const filterParam = selectedDriveId && selectedDriveId !== 'ALL' ? Number(selectedDriveId) : null;
+      const data = await getCollegeAnalytics(filterParam);
+      setAnalytics(data);
+    } catch (e) {
+      message.error(e.response?.data?.error || e.response?.data?.message || 'Failed to fetch placement analytics');
+    } finally {
+      setLoading(false);
+    }
+  }, [selectedDriveId]);
+
+  useEffect(() => {
+    loadSupportingData();
+  }, [loadSupportingData]);
+
+  useEffect(() => {
+    fetchAnalytics();
+  }, [fetchAnalytics]);
+
+  const summary = analytics?.summary || {};
+  const roundFunnel = analytics?.roundFunnel || [];
+  const shortlistedStudents = analytics?.shortlistedStudents || [];
+
+  const chartData = roundFunnel.map((item) => ({
+    name: selectedDriveId === 'ALL' && drives.length > 1
+      ? `D${item.driveId} · R${item.roundNumber || '?'}`
+      : `R${item.roundNumber || '?'}: ${item.roundTitle || ''}`.slice(0, 22),
+    fullLabel: `Round ${item.roundNumber || ''}: ${item.roundTitle || `Round #${item.roundId}`}`,
+    driveTitle: item.driveTitle,
+    enrolled: item.enrolledCount ?? 0,
+    submitted: item.submittedCount ?? 0,
+    advanced: item.advancedCount ?? 0,
+    avgScore: item.avgScore ?? 0,
+    passRate: item.passRate ?? 0,
+  }));
+
+  const handleExportCsv = () => {
+    if (shortlistedStudents.length === 0) {
+      message.warning('No shortlisted students to export');
+      return;
+    }
+
+    const headers = [
+      'Student ID',
+      'Student Name',
+      'SAP ID',
+      'Drive',
+      'Round',
+      'MCQ Score',
+      'Coding Score',
+      'Subjective Score',
+      'Total Score',
+      'Percentile',
+      'Status',
+    ];
+
+    const rows = shortlistedStudents.map((r) => {
+      const stu = studentMap[r.studentId];
+      return [
+        r.studentId,
+        stu?.name || `Student #${r.studentId}`,
+        stu?.sapId || '',
+        r.driveTitle || `Drive #${r.driveId}`,
+        r.roundNumber ? `Round ${r.roundNumber}: ${r.roundTitle || ''}` : (r.roundTitle || `Round #${r.roundId}`),
+        r.mcqScore ?? 0,
+        r.codingScore ?? 0,
+        r.subjectiveScore ?? 0,
+        r.totalScore ?? 0,
+        r.percentile != null ? `${Number(r.percentile).toFixed(2)}%` : '-',
+        r.status || 'ADVANCED',
+      ].map(escapeCsvCell).join(',');
+    });
+
+    const csv = '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const selectedDriveObj = drives.find((d) => String(d.driveId) === String(selectedDriveId));
+    const driveOrAll = selectedDriveId === 'ALL'
+      ? 'all'
+      : (selectedDriveObj?.title || `drive_${selectedDriveId}`).replace(/\s+/g, '_').toLowerCase();
+    link.href = url;
+    link.download = `college_shortlist_${driveOrAll}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    message.success('Shortlist CSV exported');
+  };
+
+  const shortlistColumns = [
+    {
+      title: 'STUDENT',
+      dataIndex: 'studentId',
+      key: 'studentId',
+      render: (studentId) => {
+        const stu = studentMap[studentId];
+        return (
+          <div>
+            <div style={{ color: '#FAFAFA', fontWeight: 600, fontSize: 13 }}>
+              {stu?.name || `Student #${studentId}`}
+            </div>
+            <div style={{ color: '#71717A', fontSize: 11, fontFamily: "'JetBrains Mono', monospace" }}>
+              {stu?.sapId || `ID #${studentId}`}
+            </div>
+          </div>
+        );
+      },
+    },
+    {
+      title: 'DRIVE',
+      dataIndex: 'driveTitle',
+      key: 'driveTitle',
+      render: (val, r) => (
+        <span style={{ color: '#E4E4E7', fontSize: 13 }}>{val || `Drive #${r.driveId}`}</span>
+      ),
+    },
+    {
+      title: 'ROUND',
+      dataIndex: 'roundTitle',
+      key: 'roundTitle',
+      render: (val, r) => (
+        <span style={{ color: '#A1A1AA', fontSize: 12 }}>
+          {r.roundNumber ? `R${r.roundNumber}: ${val || ''}` : (val || `Round #${r.roundId}`)}
+        </span>
+      ),
+    },
+    {
+      title: 'MCQ',
+      dataIndex: 'mcqScore',
+      key: 'mcqScore',
+      render: (v) => (
+        <span style={{ color: '#60A5FA', fontFamily: "'JetBrains Mono', monospace", fontWeight: 600 }}>
+          {v ?? 0}
+        </span>
+      ),
+    },
+    {
+      title: 'CODING',
+      dataIndex: 'codingScore',
+      key: 'codingScore',
+      render: (v) => (
+        <span style={{ color: '#34D399', fontFamily: "'JetBrains Mono', monospace", fontWeight: 600 }}>
+          {v ?? 0}
+        </span>
+      ),
+    },
+    {
+      title: 'SUBJECTIVE',
+      dataIndex: 'subjectiveScore',
+      key: 'subjectiveScore',
+      render: (v) => (
+        <span style={{ color: '#A1A1AA', fontFamily: "'JetBrains Mono', monospace", fontWeight: 600 }}>
+          {v ?? 0}
+        </span>
+      ),
+    },
+    {
+      title: 'TOTAL SCORE',
+      dataIndex: 'totalScore',
+      key: 'totalScore',
+      render: (v) => (
+        <span style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          backgroundColor: 'rgba(16, 185, 129, 0.12)',
+          border: '1px solid rgba(16, 185, 129, 0.3)',
+          color: '#10B981',
+          padding: '2px 8px',
+          borderRadius: 6,
+          fontFamily: "'JetBrains Mono', monospace",
+          fontWeight: 700,
+          fontSize: 12,
+        }}>
+          {v ?? 0}
+        </span>
+      ),
+    },
+    {
+      title: 'PERCENTILE',
+      dataIndex: 'percentile',
+      key: 'percentile',
+      render: (v) => (
+        <span style={{ color: '#A1A1AA', fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}>
+          {v != null ? `${Number(v).toFixed(2)}%` : '-'}
+        </span>
+      ),
+    },
+    {
+      title: 'STATUS',
+      dataIndex: 'status',
+      key: 'status',
+      render: (status) => (
+        <Tag color="green" style={{ borderRadius: 9999, fontSize: 11, fontWeight: 600 }}>
+          {status || 'ADVANCED'}
+        </Tag>
+      ),
+    },
+  ];
+
+  return (
+    <>
+      {/* Header & Filter Ribbon */}
+      <div style={{ ...sectionHeader, flexWrap: 'wrap', gap: 12 }}>
+        <div>
+          <h2 style={pageTitle}>Placement Analytics</h2>
+          <p style={sectionSubtext}>Track student progression, round conversion funnel, and shortlists</p>
+        </div>
+        <Space size={10} wrap>
+          <Select
+            value={selectedDriveId}
+            onChange={(val) => setSelectedDriveId(val)}
+            className="dark-select"
+            popupClassName="dark-dropdown"
+            style={{ width: 250, height: 38 }}
+            options={[
+              { value: 'ALL', label: 'All Drives' },
+              ...drives.map((d) => ({ value: String(d.driveId), label: d.title })),
+            ]}
+          />
+          <Button
+            style={btnGhost}
+            icon={<ReloadOutlined spin={loading} />}
+            loading={loading}
+            onClick={() => {
+              loadSupportingData();
+              fetchAnalytics();
+            }}
+          >
+            Refresh
+          </Button>
+        </Space>
+      </div>
+
+      {/* 4 KPI Metric Cards */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 16, marginBottom: 24 }}>
+        <MetricCard
+          title="TOTAL STUDENTS"
+          value={summary.totalStudents ?? 0}
+          subtitle="registered"
+          icon={<TeamOutlined />}
+          color="#3B82F6"
+        />
+        <MetricCard
+          title="TOTAL SUBMISSIONS"
+          value={summary.totalSubmissions ?? 0}
+          subtitle={`${summary.totalDrives ?? 0} drives`}
+          icon={<FileTextOutlined />}
+          color="#60A5FA"
+        />
+        <MetricCard
+          title="STUDENTS ADVANCED"
+          value={summary.totalAdvanced ?? 0}
+          subtitle="shortlisted"
+          icon={<CheckCircleOutlined />}
+          color="#10B981"
+        />
+        <MetricCard
+          title="QUALIFICATION RATE"
+          value={`${Number(summary.qualificationRate ?? 0).toFixed(2)}%`}
+          subtitle={`${summary.totalEliminated ?? 0} eliminated`}
+          icon={<TrophyOutlined />}
+          color="#F59E0B"
+        />
+      </div>
+
+      {/* Round-Wise Conversion Funnel Chart */}
+      <div style={{
+        backgroundColor: '#121216',
+        border: '1px solid #27272A',
+        borderRadius: 12,
+        padding: 20,
+        marginBottom: 24,
+      }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexWrap: 'wrap', gap: 8 }}>
+          <div>
+            <h3 style={{ color: '#FAFAFA', fontSize: 15, fontWeight: 700, margin: 0 }}>
+              Round-Wise Conversion Funnel
+            </h3>
+            <p style={{ color: '#71717A', fontSize: 12, margin: '2px 0 0' }}>
+              Comparison of enrolled, submitted, and advanced candidates across assessment rounds
+            </p>
+          </div>
+        </div>
+
+        {loading && !analytics ? (
+          <div style={{ textAlign: 'center', padding: 60 }}>
+            <Spin size="large" />
+          </div>
+        ) : chartData.length === 0 ? (
+          <div style={{
+            padding: 48,
+            textAlign: 'center',
+            background: '#09090B',
+            borderRadius: 8,
+            border: '1px dashed #27272A',
+            color: '#71717A',
+            fontSize: 13,
+          }}>
+            No round assessment data available yet for the selected drive filter.
+          </div>
+        ) : (
+          <div style={{ width: '100%', height: 320 }}>
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={chartData} margin={{ top: 10, right: 16, left: -12, bottom: 8 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#27272A" vertical={false} />
+                <XAxis
+                  dataKey="name"
+                  tick={{ fill: '#A1A1AA', fontSize: 12 }}
+                  axisLine={{ stroke: '#27272A' }}
+                  tickLine={false}
+                />
+                <YAxis
+                  allowDecimals={false}
+                  tick={{ fill: '#A1A1AA', fontSize: 12 }}
+                  axisLine={{ stroke: '#27272A' }}
+                  tickLine={false}
+                />
+                <RechartsTooltip content={<FunnelChartTooltip />} cursor={{ fill: 'rgba(255,255,255,0.03)' }} />
+                <Legend wrapperStyle={{ fontSize: 12, color: '#A1A1AA', paddingTop: 8 }} />
+                <Bar dataKey="enrolled" name="Enrolled" fill="#3B82F6" radius={[4, 4, 0, 0]} maxBarSize={38} />
+                <Bar dataKey="submitted" name="Submitted" fill="#F59E0B" radius={[4, 4, 0, 0]} maxBarSize={38} />
+                <Bar dataKey="advanced" name="Advanced" fill="#10B981" radius={[4, 4, 0, 0]} maxBarSize={38} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        )}
+      </div>
+
+      {/* Shortlisted / Advanced Students Table */}
+      <div style={{
+        backgroundColor: '#121216',
+        border: '1px solid #27272A',
+        borderRadius: 12,
+        overflow: 'hidden',
+      }}>
+        <div style={{
+          padding: '16px 20px',
+          borderBottom: '1px solid #27272A',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 12,
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <h3 style={{ color: '#FAFAFA', fontSize: 15, fontWeight: 700, margin: 0 }}>
+              Shortlisted / Advanced Students
+            </h3>
+            <Tag color="green" style={{ borderRadius: 9999, margin: 0, fontWeight: 600 }}>
+              {shortlistedStudents.length}
+            </Tag>
+          </div>
+          <Button
+            style={btnPrimary}
+            icon={<DownloadOutlined />}
+            onClick={handleExportCsv}
+            disabled={shortlistedStudents.length === 0}
+          >
+            Export CSV
+          </Button>
+        </div>
+
+        <div className="dark-table">
+          <Table
+            dataSource={shortlistedStudents}
+            columns={shortlistColumns}
+            loading={loading}
+            rowKey={(r) => `${r.studentId}-${r.roundId}`}
+            pagination={{ pageSize: 8 }}
+            size="middle"
+            style={{ background: 'transparent' }}
+            locale={{ emptyText: <span style={{ color: '#71717A' }}>No advanced candidates yet</span> }}
+          />
+        </div>
+      </div>
+    </>
+  );
+};
+
+// ═══════════════════════════════════════════════════════════════════
 // MAIN COMPONENT — COLLEGE DASHBOARD
 // ═══════════════════════════════════════════════════════════════════
 const CollegeDashboard = () => {
@@ -839,6 +1314,8 @@ const CollegeDashboard = () => {
         return <StudentDirectorySection userId={userId} />;
       case SECTIONS.ENROLLMENTS:
         return <DriveEnrollmentsSection userId={userId} selectedDrive={selectedDriveForEnroll} />;
+      case SECTIONS.ANALYTICS:
+        return <PlacementAnalyticsSection userId={userId} />;
       default:
         return null;
     }
