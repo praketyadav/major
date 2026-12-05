@@ -6,7 +6,10 @@ import lombok.NoArgsConstructor;
 import java.time.LocalDateTime;
 
 @Entity
-@Table(name = "subjective_reviews")
+@Table(
+    name = "subjective_reviews",
+    uniqueConstraints = @UniqueConstraint(columnNames = {"result_id", "question_id"})
+)
 @Data
 @NoArgsConstructor
 public class SubjectiveReview {

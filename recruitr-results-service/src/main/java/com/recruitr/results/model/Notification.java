@@ -24,7 +24,10 @@ public class Notification {
     @Column(nullable = false)
     private String message;
 
-    @Column(nullable = false)
+    @Column(name = "type", length = 80)
+    private String type = "INFO";
+
+    @Column(name = "is_read", nullable = false)
     private boolean read = false;
 
     @Column(name = "created_at", updatable = false)
