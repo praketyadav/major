@@ -3,7 +3,7 @@ import {
   Table, Form, Input, InputNumber, Button,
   Alert, Tag, Space, Typography, Divider,
   Spin, Row, Col, Descriptions, Modal, Tabs,
-  Dropdown, message, Tooltip, Select
+  Dropdown, message, Tooltip, Select, Progress
 } from 'antd';
 import {
   DashboardOutlined, BankOutlined, ShopOutlined,
@@ -12,10 +12,16 @@ import {
   CopyOutlined, CheckOutlined, LogoutOutlined,
   GlobalOutlined, CheckCircleOutlined,
   CloseCircleOutlined, TeamOutlined, KeyOutlined,
-  SettingOutlined, SafetyCertificateOutlined
+  SettingOutlined, SafetyCertificateOutlined,
+  BarChartOutlined, TrophyOutlined, FileTextOutlined
 } from '@ant-design/icons';
+import {
+  ResponsiveContainer, BarChart, Bar, XAxis, YAxis,
+  CartesianGrid, Tooltip as RechartsTooltip, Legend, Cell
+} from 'recharts';
 import { useAuth } from '../../auth/AuthContext';
 import NotificationBell from '../../components/NotificationBell';
+import { getPlatformAnalytics } from '../../api/resultsService';
 import axiosInstance from '../../api/axiosInstance';
 
 const { Title, Text } = Typography;
@@ -80,6 +86,11 @@ const SuperAdminDashboard = () => {
   const [analytics, setAnalytics] = useState(null);
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [analyticsError, setAnalyticsError] = useState('');
+
+  // ── Platform Analytics State ────────────────────────
+  const [platformAnalytics, setPlatformAnalytics] = useState(null);
+  const [platformLoading, setPlatformLoading] = useState(false);
+  const [platformError, setPlatformError] = useState('');
 
   // ── Colleges State ──────────────────────────────────
   const [collegeForm] = Form.useForm();
@@ -172,14 +183,32 @@ const SuperAdminDashboard = () => {
     }
   }, []);
 
+  // ── Fetch Platform Analytics ─────────────────────────
+  const fetchPlatformAnalytics = useCallback(async () => {
+    setPlatformLoading(true);
+    setPlatformError('');
+    try {
+      const data = await getPlatformAnalytics();
+      setPlatformAnalytics(data);
+    } catch (err) {
+      setPlatformError(
+        err.response?.data?.error || err.response?.data?.message || 'Failed to fetch platform analytics'
+      );
+    } finally {
+      setPlatformLoading(false);
+    }
+  }, []);
+
   // ── Fetch tables when switching to their tabs ───────
   useEffect(() => {
     if (activeSection === 'colleges') {
       fetchCollegeList();
     } else if (activeSection === 'companies') {
       fetchCompanyList();
+    } else if (activeSection === 'analytics') {
+      fetchPlatformAnalytics();
     }
-  }, [activeSection, fetchCollegeList, fetchCompanyList]);
+  }, [activeSection, fetchCollegeList, fetchCompanyList, fetchPlatformAnalytics]);
 
   // ── Register College Admin ──────────────────────────
   const handleCollegeSubmit = async (values) => {
@@ -1822,11 +1851,341 @@ const SuperAdminDashboard = () => {
     </div>
   );
 
+  // ── Platform Analytics Renderer ─────────────────────
+  const renderPlatformAnalytics = () => {
+    const summary = platformAnalytics?.summary || {};
+    const scoreAverages = platformAnalytics?.scoreAverages || {};
+    const driveBreakdown = platformAnalytics?.driveBreakdown || [];
+
+    const participationData = driveBreakdown.map((d) => ({
+      name: (d.driveTitle || `Drive #${d.driveId}`).slice(0, 18),
+      fullTitle: d.driveTitle || `Drive #${d.driveId}`,
+      submissions: d.totalSubmissions ?? 0,
+      advanced: d.advancedCount ?? 0,
+      passRate: d.passRate ?? 0,
+    }));
+
+    const scoreChartData = [
+      { label: 'Avg MCQ', value: scoreAverages.avgMcqScore ?? 0, color: '#3B82F6' },
+      { label: 'Avg Coding', value: scoreAverages.avgCodingScore ?? 0, color: '#10B981' },
+      { label: 'Avg Subjective', value: scoreAverages.avgSubjectiveScore ?? 0, color: '#F59E0B' },
+      { label: 'Avg Total', value: scoreAverages.avgTotalScore ?? 0, color: '#8B5CF6' },
+    ];
+
+    const darkChartTooltip = ({ active, payload, label }) => {
+      if (!active || !payload || payload.length === 0) return null;
+      const item = payload[0]?.payload;
+      return (
+        <div style={{
+          background: '#121216',
+          border: '1px solid #27272A',
+          borderRadius: 8,
+          padding: '10px 14px',
+          boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
+        }}>
+          <div style={{ color: '#FAFAFA', fontWeight: 700, fontSize: 12, marginBottom: 6 }}>
+            {item?.fullTitle || item?.label || label}
+          </div>
+          {payload.map((entry) => (
+            <div key={entry.dataKey} style={{ display: 'flex', justifyContent: 'space-between', gap: 16, fontSize: 12, marginBottom: 2 }}>
+              <span style={{ color: entry.color || '#A1A1AA' }}>{entry.name || entry.dataKey}</span>
+              <span style={{ color: '#FAFAFA', fontWeight: 700, fontFamily: 'monospace' }}>{entry.value}</span>
+            </div>
+          ))}
+        </div>
+      );
+    };
+
+    const kpis = [
+      { title: 'TOTAL COMPANIES', value: summary.totalCompanies ?? 0, sub: 'Partners', icon: <ShopOutlined />, color: '#10B981' },
+      { title: 'TOTAL COLLEGES', value: summary.totalColleges ?? 0, sub: 'Campuses', icon: <BankOutlined />, color: '#3B82F6' },
+      { title: 'TOTAL STUDENTS', value: summary.totalStudents ?? 0, sub: 'Registered', icon: <TeamOutlined />, color: '#8B5CF6' },
+      { title: 'ACTIVE DRIVES', value: summary.totalDrives ?? 0, sub: `${summary.totalRounds ?? 0} Rounds`, icon: <GlobalOutlined />, color: '#F59E0B' },
+      { title: 'TOTAL SUBMISSIONS', value: summary.totalSubmissions ?? 0, sub: `${summary.pendingReviews ?? 0} Pending Review`, icon: <FileTextOutlined />, color: '#60A5FA' },
+      { title: 'PLATFORM PASS RATE', value: `${Number(summary.overallPassRate ?? 0).toFixed(2)}%`, sub: `${summary.totalAdvanced ?? 0} Advanced`, icon: <TrophyOutlined />, color: '#10B981' },
+    ];
+
+    const drivePerfColumns = [
+      {
+        title: 'DRIVE TITLE',
+        dataIndex: 'driveTitle',
+        key: 'driveTitle',
+        render: (val, r) => (
+          <span style={{ color: THEME.textPrimary, fontWeight: 600 }}>
+            {val || `Drive #${r.driveId}`}
+          </span>
+        ),
+      },
+      {
+        title: 'ROUNDS',
+        dataIndex: 'roundsCount',
+        key: 'roundsCount',
+        width: 95,
+        render: (v) => <span style={{ color: THEME.textSecondary, fontFamily: 'monospace' }}>{v ?? 0}</span>,
+      },
+      {
+        title: 'SUBMISSIONS',
+        dataIndex: 'totalSubmissions',
+        key: 'totalSubmissions',
+        width: 120,
+        render: (v) => <span style={{ color: '#60A5FA', fontFamily: 'monospace', fontWeight: 600 }}>{v ?? 0}</span>,
+      },
+      {
+        title: 'ADVANCED',
+        dataIndex: 'advancedCount',
+        key: 'advancedCount',
+        width: 110,
+        render: (v) => <span style={{ color: '#10B981', fontFamily: 'monospace', fontWeight: 600 }}>{v ?? 0}</span>,
+      },
+      {
+        title: 'ELIMINATED',
+        dataIndex: 'eliminatedCount',
+        key: 'eliminatedCount',
+        width: 115,
+        render: (v) => <span style={{ color: '#EF4444', fontFamily: 'monospace', fontWeight: 600 }}>{v ?? 0}</span>,
+      },
+      {
+        title: 'AVG SCORE',
+        dataIndex: 'avgScore',
+        key: 'avgScore',
+        width: 115,
+        render: (v) => <span style={{ color: THEME.textPrimary, fontFamily: 'monospace', fontWeight: 600 }}>{Number(v ?? 0).toFixed(2)}</span>,
+      },
+      {
+        title: 'PASS RATE',
+        dataIndex: 'passRate',
+        key: 'passRate',
+        width: 190,
+        render: (v) => {
+          const pct = Number(v ?? 0);
+          return (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <Progress
+                percent={Math.min(100, Math.max(0, pct))}
+                showInfo={false}
+                size="small"
+                strokeColor={pct >= 50 ? '#10B981' : '#F59E0B'}
+                trailColor="#27272A"
+                style={{ width: 80, margin: 0 }}
+              />
+              <Tag color={pct >= 50 ? 'green' : 'orange'} style={{ borderRadius: 9999, margin: 0, fontFamily: 'monospace', fontWeight: 600 }}>
+                {pct.toFixed(2)}%
+              </Tag>
+            </div>
+          );
+        },
+      },
+    ];
+
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 16 }}>
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 4 }}>
+              <h1 style={{ margin: 0, fontSize: 26, fontWeight: 800, color: THEME.textPrimary, fontFamily: 'Plus Jakarta Sans, sans-serif', letterSpacing: '-0.02em' }}>
+                Platform Analytics
+              </h1>
+              <span style={{
+                fontSize: 11,
+                padding: '2px 8px',
+                borderRadius: 4,
+                fontWeight: 700,
+                backgroundColor: 'rgba(16, 185, 129, 0.15)',
+                color: '#10B981',
+                border: '1px solid rgba(16, 185, 129, 0.3)',
+              }}>
+                LIVE TELEMETRY
+              </span>
+            </div>
+            <p style={{ margin: 0, fontSize: 14, color: THEME.textSecondary }}>
+              Cross-tenant participation, automated scoring averages, and drive conversion benchmarks.
+            </p>
+          </div>
+          <Button
+            icon={<ReloadOutlined spin={platformLoading} />}
+            loading={platformLoading}
+            onClick={fetchPlatformAnalytics}
+            style={{ ...btnGhost, height: 40 }}
+          >
+            Refresh Analytics
+          </Button>
+        </div>
+
+        {platformError && (
+          <Alert
+            type="error"
+            message={platformError}
+            showIcon
+            closable
+            onClose={() => setPlatformError('')}
+            style={{ backgroundColor: 'rgba(239, 68, 68, 0.1)', borderColor: 'rgba(239, 68, 68, 0.3)', color: THEME.danger, borderRadius: 8 }}
+          />
+        )}
+
+        {/* 6 KPI Metric Cards */}
+        <Row gutter={[16, 16]}>
+          {kpis.map((kpi) => (
+            <Col xs={24} sm={12} md={8} xl={4} key={kpi.title}>
+              <div style={{
+                position: 'relative',
+                overflow: 'hidden',
+                borderRadius: 12,
+                backgroundColor: '#121216',
+                border: `1px solid ${THEME.border}`,
+                padding: '16px 18px',
+                height: '100%',
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'space-between',
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+                  <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.08em', color: '#A1A1AA', textTransform: 'uppercase' }}>
+                    {kpi.title}
+                  </span>
+                  <div style={{
+                    width: 28,
+                    height: 28,
+                    borderRadius: 7,
+                    backgroundColor: `${kpi.color}22`,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    color: kpi.color,
+                    fontSize: 14,
+                  }}>
+                    {kpi.icon}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 6 }}>
+                  <span style={{ fontSize: 24, fontWeight: 700, color: '#FAFAFA', letterSpacing: '-0.02em', lineHeight: 1 }}>
+                    {platformLoading && !platformAnalytics ? <Spin size="small" /> : kpi.value}
+                  </span>
+                  <span style={{ fontSize: 11, fontFamily: 'monospace', color: '#71717A', whiteSpace: 'nowrap' }}>
+                    {kpi.sub}
+                  </span>
+                </div>
+                <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: 2, background: `linear-gradient(90deg, ${kpi.color}80, transparent)` }} />
+              </div>
+            </Col>
+          ))}
+        </Row>
+
+        {/* Two Side-by-Side Dark Charts */}
+        <Row gutter={[16, 16]}>
+          <Col xs={24} lg={12}>
+            <div style={{
+              backgroundColor: '#121216',
+              border: `1px solid ${THEME.border}`,
+              borderRadius: 12,
+              padding: 20,
+              height: '100%',
+            }}>
+              <h3 style={{ color: '#FAFAFA', fontSize: 15, fontWeight: 700, margin: '0 0 4px' }}>
+                Drive Participation &amp; Qualification
+              </h3>
+              <p style={{ color: '#71717A', fontSize: 12, margin: '0 0 16px' }}>
+                Submissions vs. Advanced candidates across recruitment drives
+              </p>
+              {platformLoading && !platformAnalytics ? (
+                <div style={{ textAlign: 'center', padding: 64 }}><Spin size="large" /></div>
+              ) : participationData.length === 0 ? (
+                <div style={{ padding: 48, textAlign: 'center', background: '#09090B', borderRadius: 8, border: '1px dashed #27272A', color: '#71717A', fontSize: 13 }}>
+                  No drive submission telemetry recorded yet.
+                </div>
+              ) : (
+                <div style={{ width: '100%', height: 280 }}>
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={participationData} margin={{ top: 8, right: 12, left: -14, bottom: 4 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#27272A" vertical={false} />
+                      <XAxis dataKey="name" tick={{ fill: '#A1A1AA', fontSize: 11 }} axisLine={{ stroke: '#27272A' }} tickLine={false} />
+                      <YAxis allowDecimals={false} tick={{ fill: '#A1A1AA', fontSize: 11 }} axisLine={{ stroke: '#27272A' }} tickLine={false} />
+                      <RechartsTooltip content={darkChartTooltip} cursor={{ fill: 'rgba(255,255,255,0.03)' }} />
+                      <Legend wrapperStyle={{ fontSize: 12, color: '#A1A1AA' }} />
+                      <Bar dataKey="submissions" name="Submissions" fill="#3B82F6" radius={[4, 4, 0, 0]} maxBarSize={36} />
+                      <Bar dataKey="advanced" name="Advanced" fill="#10B981" radius={[4, 4, 0, 0]} maxBarSize={36} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
+            </div>
+          </Col>
+
+          <Col xs={24} lg={12}>
+            <div style={{
+              backgroundColor: '#121216',
+              border: `1px solid ${THEME.border}`,
+              borderRadius: 12,
+              padding: 20,
+              height: '100%',
+            }}>
+              <h3 style={{ color: '#FAFAFA', fontSize: 15, fontWeight: 700, margin: '0 0 4px' }}>
+                Average Score Breakdown
+              </h3>
+              <p style={{ color: '#71717A', fontSize: 12, margin: '0 0 16px' }}>
+                Platform-wide mean MCQ, Coding, Subjective, and Total scores
+              </p>
+              {platformLoading && !platformAnalytics ? (
+                <div style={{ textAlign: 'center', padding: 64 }}><Spin size="large" /></div>
+              ) : (summary.totalSubmissions ?? 0) === 0 ? (
+                <div style={{ padding: 48, textAlign: 'center', background: '#09090B', borderRadius: 8, border: '1px dashed #27272A', color: '#71717A', fontSize: 13 }}>
+                  No exam results scored yet across the platform.
+                </div>
+              ) : (
+                <div style={{ width: '100%', height: 280 }}>
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={scoreChartData} margin={{ top: 8, right: 12, left: -14, bottom: 4 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#27272A" vertical={false} />
+                      <XAxis dataKey="label" tick={{ fill: '#A1A1AA', fontSize: 11 }} axisLine={{ stroke: '#27272A' }} tickLine={false} />
+                      <YAxis tick={{ fill: '#A1A1AA', fontSize: 11 }} axisLine={{ stroke: '#27272A' }} tickLine={false} />
+                      <RechartsTooltip content={darkChartTooltip} cursor={{ fill: 'rgba(255,255,255,0.03)' }} />
+                      <Bar dataKey="value" name="Average Score" radius={[6, 6, 0, 0]} maxBarSize={48}>
+                        {scoreChartData.map((entry) => (
+                          <Cell key={entry.label} fill={entry.color} />
+                        ))}
+                      </Bar>
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
+            </div>
+          </Col>
+        </Row>
+
+        {/* Drive Performance Table */}
+        <div style={{
+          backgroundColor: '#121216',
+          border: `1px solid ${THEME.border}`,
+          borderRadius: 12,
+          overflow: 'hidden',
+        }}>
+          <div style={{ padding: '16px 20px', borderBottom: `1px solid ${THEME.border}` }}>
+            <h3 style={{ color: '#FAFAFA', fontSize: 15, fontWeight: 700, margin: 0 }}>
+              Drive Performance Breakdown
+            </h3>
+          </div>
+          <div className="recruitr-dark-table-container">
+            <Table
+              dataSource={driveBreakdown}
+              columns={drivePerfColumns}
+              loading={platformLoading}
+              rowKey={(r) => r.driveId}
+              pagination={{ pageSize: 8 }}
+              size="middle"
+              locale={{ emptyText: <span style={{ color: '#71717A' }}>No drives found</span> }}
+            />
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   // ── Main Content Router ─────────────────────────────
   const renderActiveSection = () => {
     switch (activeSection) {
       case 'overview':
         return renderOverview();
+      case 'analytics':
+        return renderPlatformAnalytics();
       case 'colleges':
         return renderColleges();
       case 'companies':
@@ -2202,6 +2561,7 @@ const SuperAdminDashboard = () => {
           <nav style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {[
               { key: 'overview', label: 'Overview', icon: <DashboardOutlined /> },
+              { key: 'analytics', label: 'Platform Analytics', icon: <BarChartOutlined /> },
               { key: 'colleges', label: 'Colleges', icon: <BankOutlined /> },
               { key: 'companies', label: 'Companies', icon: <ShopOutlined /> },
               { key: 'accounts', label: 'User Accounts', icon: <UserOutlined /> },
